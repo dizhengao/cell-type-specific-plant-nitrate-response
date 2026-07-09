@@ -1,0 +1,1609 @@
+---
+title: '1. Integration using homology groups (EnsemblPlant)'
+author: "ZD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE, dpi = 600)
+setwd("/Users/wez23nor/Library/CloudStorage/OneDrive-NorwichBioscienceInstitutes/RNAseq-Analysis/All_2024/Github_Repo/src/Tomato")
+```
+
+```{r, message=FALSE}
+# Load packages and functions
+suppressMessages({
+  library(patchwork)
+  library(DESeq2)
+  library(knitr)
+  library(Seurat)
+  library(ggVennDiagram)
+  library(pheatmap)
+  library(UpSetR)
+  library(gprofiler2)
+  library(grid)
+  library(eulerr)
+  library(cowplot)
+  library(clusterProfiler)
+  library(tidyverse)
+})
+
+source('../Functions.R')
+# use classic theme and set transparent background
+theme_set(
+  theme_classic() +
+  theme(
+    panel.background = element_rect(fill = "transparent", colour = NA),
+    plot.background = element_rect(fill = "transparent", colour = NA),
+    legend.background = element_rect(fill = "transparent", colour = NA),
+    legend.box.background = element_rect(fill = "transparent", colour = NA)
+  )
+)
+
+# Set parameters
+saverds <- FALSE
+alpha <- 0.05
+padj_cutoff <- 0.05
+log2fc_cutoff <- 1
+venn_cols <- c("#ea7d90", "#bae3f4","#fabf01", "#82c785")
+results_dir <- "../../results/"
+ref_dir <- "../../references/"
+```
+
+
+```{r}
+nxt_root <- readxl::read_excel(paste0(ref_dir, "GOI.xlsx"), sheet = "varala2018") %>%
+    dplyr::filter(Tissue == "Root") %>%
+    dplyr::pull(GeneID)
+```
+
+
+## 1. Process databases
+
+```{r}
+orthology_EnsemblPlant <- readxl::read_excel(paste0(ref_dir,"GOI.xlsx"), sheet = "orthology_EnsemblPlant",col_types = "text") %>% 
+  mutate(Sl_GeneID = gsub("\\.\\d+$", "", Sl_GeneID),
+         has_pair = !is.na(At_GeneID) & !is.na(Sl_GeneID))
+orthology_kk <- readxl::read_excel(paste0(ref_dir,"GOI.xlsx"), sheet = "orthology_kk",col_types = "text") %>% 
+  rename(Sl_GeneID = Sl_ITAG2.4, At_GeneID = Ath_TAIR10.26) %>% 
+  mutate(At_GeneID = gsub("\\.\\d+$", "", At_GeneID),
+         across(everything(), ~ na_if(.x, "-")),
+         has_pair = !is.na(At_GeneID) & !is.na(Sl_GeneID),
+         n_At_per_Sl = ave(At_GeneID, Sl_GeneID, FUN = function(x) sum(!is.na(x))),
+         n_Sl_per_At = ave(Sl_GeneID, At_GeneID, FUN = function(x) sum(!is.na(x))),
+         one2one = has_pair & n_At_per_Sl == 1 & n_Sl_per_At == 1) 
+```
+
+```{r}
+head(orthology_EnsemblPlant)
+head(orthology_kk)
+```
+
+How many sl and at genes have orthologs in both dataset
+```{r}
+orthology_summary <- bind_rows(
+  orthology_EnsemblPlant %>%
+    summarise(
+      database = "EnsemblPlant",
+      n_At = n_distinct(At_GeneID[has_pair]),
+      n_Sl = n_distinct(Sl_GeneID[has_pair]),
+      n_one2one = sum(Sl_homology_type == "ortholog_one2one", na.rm = TRUE)
+    ),
+  orthology_kk %>%
+    summarise(
+      database = "KK",
+      n_At = n_distinct(At_GeneID[has_pair]),
+      n_Sl = n_distinct(Sl_GeneID[has_pair]),
+      n_one2one = sum(has_pair & n_At_per_Sl == 1 & n_Sl_per_At == 1)
+    )
+)
+
+print(orthology_summary)
+```
+
+compare one2one pairs between two datasets
+```{r, fig.height=3, fig.width=3}
+one2one_EnsemblPlant <- orthology_EnsemblPlant %>%
+  filter(Sl_homology_type == "ortholog_one2one") %>%
+  select(At_GeneID, Sl_GeneID)
+one2one_kk <- orthology_kk %>%
+    filter(one2one) %>%
+    select(At_GeneID, Sl_GeneID)
+
+# euler diagram
+plot(euler(list(
+  EnsemblPlant = one2one_EnsemblPlant$Sl_GeneID,
+  KK = one2one_kk$Sl_GeneID
+)),
+    fills = c("#ea7d90", "#bae3f4"), quantities = TRUE)
+
+```
+
+```{r}
+# Check how many organelle genes are in each database (these are useless as sc objects don't have them)
+orthology_kk %>%
+  filter(!is.na(At_GeneID)) %>%
+  filter(str_detect(At_GeneID, "^ATCG") | str_detect(At_GeneID, "^ATMG")) %>%
+  nrow()
+
+orthology_kk %>%
+  filter(str_detect(Sl_GeneID, "^Solyc00") ) %>%
+  nrow()
+
+orthology_EnsemblPlant %>%
+  filter(!is.na(At_GeneID)) %>%
+  filter(str_detect(At_GeneID, "^ATCG") | str_detect(At_GeneID, "^ATMG")) %>%
+  nrow()
+
+orthology_EnsemblPlant %>%
+  filter(str_detect(Sl_GeneID, "^Solyc00") ) %>%
+  nrow()
+```
+
+### create orthology groups
+
+EnsemblPlant:
+```{r}
+library(igraph)
+
+# Build a graph where edges connect At and Sl orthologs
+edges <- orthology_EnsemblPlant %>%
+  filter(has_pair) %>%
+  select(At_GeneID, Sl_GeneID)
+
+g <- graph_from_data_frame(edges, directed = FALSE)
+
+# Find connected components - genes connected directly or indirectly end up in same OG
+components <- igraph::components(g)
+
+# Map component membership back to gene IDs
+membership_df <- data.frame(
+  GeneID    = names(components$membership),
+  homolog_group = paste0("OG-", components$membership)
+)
+
+# Join back to orthology table
+orthology_long_ep <- orthology_EnsemblPlant %>%
+  filter(has_pair) %>%
+  left_join(membership_df, by = c("At_GeneID" = "GeneID")) %>%
+  select(homolog_group, At_GeneID, At_GeneName, Sl_GeneID, Sl_GeneName, Sl_homology_type)
+
+head(orthology_long_ep)
+```
+
+
+KK: As only the best At expressolog for each Sl gene is returned, there is no need to process orthology_kk anymore. But we still have to create homology_groups to 1) be able to use the same code for collapsing and 2) distinguish them from At genes. Let's name it ASxxx (Arabidopsis-Solanum).
+
+```{r}
+orthology_long_kk <- orthology_kk %>%
+  filter(has_pair) %>%
+  mutate(homolog_group = gsub("AT","AS", At_GeneID)) 
+head(orthology_long_kk)
+```
+
+
+Just to see how many Sl genes are mapped to a single At gene on average
+
+```{r}
+p1 <- orthology_kk %>%
+  filter(has_pair) %>%
+  distinct(At_GeneID, n_Sl_per_At) %>%
+  mutate(n_Sl_per_At = as.numeric(n_Sl_per_At)) %>%
+  ggplot(aes(x = n_Sl_per_At)) +
+  geom_histogram(binwidth = 1) +
+  scale_x_continuous(breaks = 1:10) +
+  labs(x = "Number of Sl genes per At gene", y = "Count", title = "At → Sl")
+
+p2 <- orthology_kk %>%
+  filter(has_pair) %>%
+  distinct(Sl_GeneID, n_At_per_Sl) %>%
+  mutate(n_At_per_Sl = as.numeric(n_At_per_Sl)) %>%
+  ggplot(aes(x = n_At_per_Sl)) +
+  geom_histogram(binwidth = 1) +
+  scale_x_continuous(breaks = 1:10) +
+  labs(x = "Number of At genes per Sl gene", y = "Count", title = "Sl → At")
+
+p1 + p2
+```
+
+Most At genes that more than 5 Sl homologs are chloroplast genes. But their Sl homologs are not annotated as chloroplast genes. These genes won't be used for integration as they are not present in both sc datasets.
+```{r}
+orthology_kk %>%
+  filter(has_pair) %>%
+  distinct(At_GeneID, n_Sl_per_At) %>%
+  filter(as.numeric(n_Sl_per_At) > 5)
+```
+
+```{r}
+orthology_kk %>% 
+  filter(At_GeneID == "ATCG01010") %>% 
+  pull(Sl_GeneID)
+```
+
+
+DE genes of At Cortex_Res
+```{r, eval=FALSE}
+int_arab <- readRDS(paste0(results_dir, "arab_subpop_6.2.rds"))
+wt <- subset(int_arab, subset = genotype == "Col0")
+rm(int_arab)
+
+Idents(wt) <- "celltype_v1.3"
+df <- FindConservedMarkers(wt, ident.1 = "Cortex_Res", grouping.var = "sample", only.pos = FALSE,
+    verbose = FALSE) %>%
+    rownames_to_column(var = "gene")
+
+write_csv(df, paste0(results_dir, "conserved_markers_celltype/wt_only-Cortex_Res.csv"))
+```
+
+
+```{r}
+conserved_markers <- read_csv(paste0(results_dir, "conserved_markers_celltype/wt_only-Cortex_Res.csv")) %>% dplyr::filter(max_pval < padj_cutoff)
+conserved_markers$avg_log2FC <- rowMeans(conserved_markers %>%
+    dplyr::select(ends_with("avg_log2FC")), na.rm = TRUE)
+conserved_markers$avg_pct.1 <- rowMeans(conserved_markers %>%
+    dplyr::select(ends_with("pct.1")), na.rm = TRUE)
+conserved_markers$avg_pct.2 <- rowMeans(conserved_markers %>%
+    dplyr::select(ends_with("pct.2")), na.rm = TRUE)
+cor_res <-  conserved_markers %>%
+        dplyr::select(gene, avg_log2FC, avg_pct.1, avg_pct.2, max_pval) %>%
+        dplyr::filter(avg_log2FC > log2fc_cutoff) %>% 
+  pull(gene)
+
+cor_res_sl <- get_sl_homologs(cor_res)
+
+
+## DE genes between res vs non-res cortex
+cortex_de_sup <- readxl::read_xlsx(path = paste0(results_dir, "Responsive_wt_DE_results_all.xlsx"), sheet = "Cortex_Res_vs_NonRes") %>% 
+  filter(Significant == "Up") %>% 
+  pull(GeneID)
+
+cortex_de_sup_sl <- get_sl_homologs(cortex_de_sup)
+
+
+```
+
+gene lists
+```{r}
+nxt_og_kk <- orthology_long_kk %>%
+  filter(At_GeneID %in% nxt_root) %>%
+  pull(homolog_group) %>%
+  unique()
+length(nxt_og_kk)
+
+nxt_og_ep <- orthology_long_ep %>%
+  filter(At_GeneID %in% nxt_root) %>%
+  pull(homolog_group) %>%
+  unique()
+length(nxt_og_ep)
+
+cor_res_og_kk <- orthology_long_kk %>%
+  filter(At_GeneID %in% cor_res) %>%
+  pull(homolog_group) %>%
+  unique()
+cor_res_og_ep <- orthology_long_ep %>%
+  filter(At_GeneID %in% cor_res) %>%
+  pull(homolog_group) %>%
+  unique()
+
+cortex_de_sup_og_kk <- orthology_long_kk %>%
+  filter(At_GeneID %in% cortex_de_sup) %>%
+  pull(homolog_group) %>%
+  unique()
+cortex_de_sup_og_ep <- orthology_long_ep %>%
+  filter(At_GeneID %in% cortex_de_sup) %>%
+  pull(homolog_group) %>%
+  unique()
+
+```
+### Load sc datasets
+
+```{r}
+if (!exists('wt')){
+  int_arab <- readRDS(paste0(results_dir, "arab_subpop_6.2.rds"))
+  wt <- subset(int_arab, subset = genotype == "Col0")
+  rm(int_arab)
+}
+if (!exists('int_tom')) int_tom <- readRDS(paste0(results_dir, "tom_cytotrace_3.0.rds"))
+
+int_tom <- AddModuleScore(int_tom, features = list(cor_res_sl), name = "cortex_res_markers")
+int_tom <- AddModuleScore(int_tom, features = list(cortex_de_sup_sl), name = "cortex_de_sup")
+```
+
+```{r}
+DotPlot(int_tom, features = c("cortex_res_markers1","cortex_de_sup1"))
+```
+
+Extract raw counts
+```{r}
+at_counts <- LayerData(wt,      assay = "RNA", layer = "counts")
+sl_counts <- LayerData(int_tom, assay = "RNA", layer = "counts")
+```
+
+## 2. Integration
+
+### 1) collapse by sum
+
+```{r}
+database <- "ep"
+method <-  "sum"
+
+# Build aggregation matrix
+make_agg_matrix <- function(expr_matrix, orthology, gene_col) {
+  ortho_sub   <- orthology %>% filter(.data[[gene_col]] %in% rownames(expr_matrix))
+  genes       <- ortho_sub[[gene_col]]
+  groups      <- ortho_sub$homolog_group
+  unique_grps <- unique(groups)
+  
+  Matrix::sparseMatrix(
+    i = match(genes, rownames(expr_matrix)),
+    j = match(groups, unique_grps),
+    x = 1,
+    dims = c(nrow(expr_matrix), length(unique_grps)),
+    dimnames = list(rownames(expr_matrix), unique_grps)
+  )
+}
+
+```
+
+```{r}
+# Collapse
+at_agg <- make_agg_matrix(at_counts, orthology_long_ep, "At_GeneID")
+sl_agg <- make_agg_matrix(sl_counts, orthology_long_ep, "Sl_GeneID")
+
+at_collapsed <- Matrix::t(Matrix::t(at_counts) %*% at_agg)  # OGs x cells
+sl_collapsed <- Matrix::t(Matrix::t(sl_counts) %*% sl_agg)  # OGs x cells
+```
+
+
+create Seurat objects
+```{r}
+# Create Seurat objects from collapsed matrices
+identical(colnames(at_collapsed), rownames(wt@meta.data)) # double-check if cell names match
+at_seurat <- CreateSeuratObject(
+  counts = at_collapsed,
+  meta.data = wt@meta.data
+)
+at_seurat <- split(at_seurat, at_seurat$sample)
+
+identical(colnames(sl_collapsed), rownames(int_tom@meta.data))
+sl_seurat <- CreateSeuratObject(
+  counts = sl_collapsed,
+  meta.data = int_tom@meta.data
+)
+sl_seurat <- split(sl_seurat, sl_seurat$sample)
+
+# Add species label to metadata
+at_seurat$species <- "Arabidopsis"
+sl_seurat$species <- "Tomato"
+```
+
+```{r}
+# Merge and normalise as usual
+merged_seurat <- merge(at_seurat, sl_seurat)
+rm(at_seurat, sl_seurat, at_agg, sl_agg, at_collapsed, sl_collapsed)
+```
+
+
+```{r}
+merged_seurat <- SCTransform(merged_seurat, verbose = FALSE)
+
+merged_seurat <- NormalizeData(merged_seurat)
+merged_seurat <- FindVariableFeatures(merged_seurat)
+merged_seurat <- ScaleData(merged_seurat)
+merged_seurat <- RunPCA(merged_seurat, verbose = FALSE)
+merged_seurat <- FindNeighbors(merged_seurat, dims = 1:30)
+merged_seurat <- FindClusters(merged_seurat, resolution = 1)
+
+merged_seurat <- RunUMAP(merged_seurat, dims = 1:30)
+```
+
+
+```{r}
+p1 <- DimPlot(merged_seurat, reduction = "umap", group.by = "sample")
+p1
+```
+
+After integration
+```{r}
+int_wt <- IntegrateLayers(object = merged_seurat, method = CCAIntegration, normalization.method = "SCT",
+    verbose = T)
+
+int_wt <- FindNeighbors(int_wt, dims = 1:30, reduction = "integrated.dr")
+int_wt <- FindClusters(int_wt, resolution = 1)
+int_wt <- RunUMAP(int_wt, dims = 1:30, reduction = "integrated.dr")
+
+ElbowPlot(int_wt, ndims = 50, reduction = "pca")
+```
+
+
+```{r}
+int_wt[["RNA"]] <- JoinLayers(int_wt[["RNA"]])
+DefaultAssay(int_wt) <- "RNA"
+int_wt <- NormalizeData(int_wt)
+int_wt$nitrate <- factor(int_wt$nitrate, levels = c("1mM", "10mM"))
+
+if (saverds) saveRDS(int_wt, file = paste0(results_dir, "int_wt_",database,"_",method,"_1.0.rds"))
+```
+
+```{r}
+p2 <- DimPlot(int_wt, reduction = "umap", group.by = "sample", alpha = 0.25)
+```
+
+```{r, fig.width = 7.7, fig.height = 4}
+(p1 +ggtitle("unintegrated")) +
+  (p2 + ggtitle("integrated")) + plot_layout(guides = "collect")
+```
+
+
+#### Visualisation of Cell Types 
+
+```{r}
+if (!exists("int_wt")) {
+  int_wt <- readRDS(paste0(results_dir, "int_wt_",database,"_",method,"_1.0.rds"))
+}
+```
+
+```{r, fig.width = 8, fig.height = 4}
+celltype_int_levels <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Exodermis", "Cortex", "Endodermis", "Pericycle", "Procambium","Phloem&Procamb", "Phloem", "Xylem")
+int_wt@meta.data <- int_wt@meta.data %>% 
+  mutate(celltype_int = factor(ifelse(species == "Arabidopsis", celltype_v1.1, celltype_v1.0), levels = celltype_int_levels))
+
+Idents(int_wt) <- "celltype_int"
+levels(int_wt) <- celltype_int_levels
+
+celltype_colors <- c(
+  "Meristematic"     = "#F8766D",
+  "Root Cap"         = "#D89000",
+  "Atrichoblast"     = "#A3A500",
+  "Trichoblast"      = "#39B600",
+  "Cortex"           = "#E76BF3",
+  "Endodermis"       = "#9590FF",
+  "Pericycle"        = "#00B0F6",
+  "Procambium"       = "#00BFC4",
+  "Phloem"           = "#00C08B",
+  "Xylem"            = "#FF62BC",
+  # Tomato-specific
+  "Exodermis"        = "#c22f83",
+  "Phloem&Procamb"   = "#00BFC4"
+  
+)
+
+(DimPlot(subset(int_wt, subset = species == "Arabidopsis"), 
+         cols = celltype_colors, alpha = 0.5, 
+         label = T, label.box = T, repel = T) + 
+   ggtitle("Arabidopsis") +NoLegend()) +
+(DimPlot(subset(int_wt, subset = species == "Tomato"),
+         cols = celltype_colors, alpha = 0.5, 
+         label = T, label.box = T, repel = T) + 
+   ggtitle("Tomato") +NoLegend())
+```
+
+Highlight each cell type
+```{r}
+arab <- subset(int_wt, subset = species == "Arabidopsis")
+tomato <- subset(int_wt, subset = species == "Tomato")
+```
+
+
+```{r, fig.height=20, fig.width=7.2}
+umap_list <- list()
+
+celltype_colors_mod <- c(
+  "Meristematic"     = "#F8766D",
+  "Root Cap"         = "#D89000",
+  "Atrichoblast"     = "#A3A500",
+  "Trichoblast"      = "#39B600",
+  "Cortex"           = "#E76BF3",
+  "Endodermis"       = "#9590FF",
+  "Pericycle"        = "#00B0F6",
+  "Procambium"       = "#00BFC4",
+  "Phloem"           = "#00BFC4", #combine with Procambium
+  "Xylem"            = "#FF62BC",
+  # Tomato-specific
+  "Exodermis"        = "#c22f83",
+  "Phloem&Procamb"   = "#00BFC4"
+  
+)
+
+cellgroups_int <- list("Meristematic" = "Meristematic", 
+                    "Root Cap" = "Root Cap", 
+                    "Atrichoblast" = "Atrichoblast", 
+                    "Trichoblast" = "Trichoblast", 
+                    "Cortex" = c("Cortex", "Exodermis"),
+                    "Endodermis" = "Endodermis", 
+                    "Pericycle" = "Pericycle", 
+                    "PP" = c("Procambium", "Phloem&Procamb", "Phloem"),
+                    "Xylem" = "Xylem")
+
+for (i in 1:range(length(cellgroups_int))) {
+  group <- names(cellgroups_int)[i]
+  ct <- cellgroups_int[[i]]
+  
+  arab_ct <- intersect(ct, unique(arab$celltype_v1.1))
+  tomato_ct <- intersect(ct, unique(tomato$celltype_v1.0))
+  
+  Idents(arab) <- factor(
+    arab$celltype_v1.1,
+    levels = arab_ct
+  )
+  Idents(tomato) <- factor(
+    tomato$celltype_v1.0,
+    levels = tomato_ct
+  )
+  
+  umap_list[[paste0(group, "_At")]] <- DimPlot(
+    arab,
+    cols = c(setNames(celltype_colors_mod[arab_ct], arab_ct)),
+    alpha = 0.5
+  ) + NoLegend()
+  umap_list[[paste0(group, "_Sl")]] <- DimPlot(
+    tomato,
+    cols = c(setNames(celltype_colors_mod[tomato_ct], tomato_ct)),
+    alpha = 0.5
+  )
+}
+
+wrap_plots(umap_list, ncol = 2) 
+```
+
+Highlight only cortex, exo and endodermis
+```{r}
+Idents(arab) <- factor(
+  arab$celltype_v1.1,
+  levels = c("Cortex","Endodermis")
+)
+
+p1 <- DimPlot(
+  arab,
+  cols = c(
+    Cortex = "#E76BF3",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Arabidopsis")
+
+```
+
+
+```{r}
+Idents(tomato) <- factor(
+  tomato$celltype_v1.0,
+  levels = c("Cortex","Exodermis","Endodermis")
+)
+
+p2 <- DimPlot(
+  tomato,
+  cols = c(
+    Cortex = "#E76BF3",
+    Exodermis = "#a3296f",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Tomato")
+```
+
+
+```{r, fig.height=4, fig.width=7.7}
+(p1 + NoLegend()) + 
+  p2
+```
+
+Hightlight responsive cortex
+```{r, fig.height=4, fig.width=7.2}
+Idents(arab) <- factor(
+  recode(arab$celltype_v1.3,
+  "Endodermis_Res"   = "Endodermis",
+  "Endodermis_NonRes" = "Endodermis"),
+  levels = c("Cortex_Res","Cortex_NonRes","Endodermis")
+)
+
+p3 <- DimPlot(
+  arab,
+  cols = c(
+    Cortex_Res = "#de28ed",
+    Cortex_NonRes = "#f2b5f7",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Arabidopsis")
+
+
+(p3 + p2) + 
+  plot_layout(guides = "collect") &
+  theme(
+    legend.position = "top",
+    legend.text = element_text(size = 10),
+    legend.box = "horizontal",
+    legend.spacing.x = unit(0.2, "cm")
+  )
+```
+
+#### Expression of N responsive genes
+
+```{r}
+int_wt <- AddModuleScore(int_wt, features = list(nxt_og_ep), name = "nxt_root")
+```
+
+
+```{r}
+FeaturePlot(int_wt, features = "nxt_root1", split.by = "species", alpha = 0.5)
+```
+
+```{r, fig.height=7, fig.width=7.2}
+FeaturePlot(int_wt, features = c("cytotrace","nxt_root1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"), alpha = 0.5) +
+  plot_layout(ncol = 2) 
+```
+
+#### Expression of Cortex_Res markers
+
+```{r}
+int_wt <- AddModuleScore(int_wt, features = list(cor_res_og_ep), name = "cortex_res_markers")
+```
+
+```{r}
+FeaturePlot(int_wt, features = "cortex_res_markers1", split.by = "species", alpha = 0.5)
+```
+
+DE genes between res vs non-res cortex
+```{r}
+int_wt <- AddModuleScore(int_wt, features = list(cortex_de_sup_og_ep), name = "cortex_de_sup")
+```
+
+```{r}
+FeaturePlot(int_wt, features = "cortex_de_sup1", split.by = "species", alpha = 0.5)
+```
+
+```{r}
+rm(merged_seurat, int_wt)
+```
+
+
+### 2) Collapse by average
+
+For each homolog group, we calculate the average expression of genes within the group instead of summing them.
+
+
+```{r}
+method <- "average"
+database <- "ep"
+```
+
+```{r}
+# Build aggregation matrix for averaging
+make_agg_matrix_avg <- function(expr_matrix, orthology, gene_col) {
+  ortho_sub   <- orthology %>% filter(.data[[gene_col]] %in% rownames(expr_matrix))
+  genes       <- ortho_sub[[gene_col]]
+  groups      <- ortho_sub$homolog_group
+  unique_grps <- unique(groups)
+  
+  # Create matrix that maps genes to groups
+  agg_matrix <- Matrix::sparseMatrix(
+    i = match(genes, rownames(expr_matrix)),
+    j = match(groups, unique_grps),
+    x = 1,
+    dims = c(nrow(expr_matrix), length(unique_grps)),
+    dimnames = list(rownames(expr_matrix), unique_grps)
+  )
+  
+  # Count genes per group for averaging
+  count_per_group <- colSums(agg_matrix)
+  
+  # Normalize each column by gene count within that group
+  agg_matrix_norm <- agg_matrix %*% Matrix::Diagonal(x = 1 / count_per_group)
+  
+  list(agg_matrix = agg_matrix, count_per_group = count_per_group, agg_matrix_norm = agg_matrix_norm)
+}
+
+# Collapse by average
+at_agg_avg <- make_agg_matrix_avg(at_counts, orthology_long_ep, "At_GeneID")
+sl_agg_avg <- make_agg_matrix_avg(sl_counts, orthology_long_ep, "Sl_GeneID")
+
+at_collapsed_avg <- Matrix::t(Matrix::t(at_counts) %*% at_agg_avg$agg_matrix_norm)  # OGs x cells
+sl_collapsed_avg <- Matrix::t(Matrix::t(sl_counts) %*% sl_agg_avg$agg_matrix_norm)  # OGs x cells
+```
+
+```{r}
+# Create Seurat objects from averaged matrices
+identical(colnames(at_collapsed_avg), rownames(wt@meta.data))
+at_seurat <- CreateSeuratObject(
+  counts = at_collapsed_avg,
+  meta.data = wt@meta.data
+)
+at_seurat <- split(at_seurat, at_seurat$sample)
+
+identical(colnames(sl_collapsed_avg), rownames(int_tom@meta.data))
+sl_seurat <- CreateSeuratObject(
+  counts = sl_collapsed_avg,
+  meta.data = int_tom@meta.data
+)
+sl_seurat <- split(sl_seurat, sl_seurat$sample)
+
+# Add species label
+at_seurat$species <- "Arabidopsis"
+sl_seurat$species <- "Tomato"
+
+# Merge and normalize
+merged_seurat <- merge(at_seurat, sl_seurat)
+rm(at_seurat, sl_seurat, at_agg_avg, sl_agg_avg, at_collapsed_avg, sl_collapsed_avg)
+```
+
+```{r}
+merged_seurat <- SCTransform(merged_seurat, verbose = FALSE)
+merged_seurat <- NormalizeData(merged_seurat)
+merged_seurat <- FindVariableFeatures(merged_seurat)
+merged_seurat <- ScaleData(merged_seurat)
+merged_seurat <- RunPCA(merged_seurat, verbose = FALSE)
+merged_seurat <- FindNeighbors(merged_seurat, dims = 1:30)
+merged_seurat <- FindClusters(merged_seurat, resolution = 1)
+merged_seurat <- RunUMAP(merged_seurat, dims = 1:30)
+
+p1 <- DimPlot(merged_seurat, reduction = "umap", group.by = "sample")
+p1
+```
+
+```{r}
+int_wt <- IntegrateLayers(object = merged_seurat, method = CCAIntegration, normalization.method = "SCT", verbose = TRUE)
+int_wt <- FindNeighbors(int_wt, dims = 1:30, reduction = "integrated.dr")
+int_wt <- FindClusters(int_wt, resolution = 1)
+int_wt <- RunUMAP(int_wt, dims = 1:30, reduction = "integrated.dr")
+
+p2 <- DimPlot(int_wt, reduction = "umap", group.by = "sample", alpha = 0.25)
+```
+
+```{r}
+(p1 + ggtitle("unintegrated")) +
+  (p2 + ggtitle("integrated")) + plot_layout(guides = "collect")
+```
+
+```{r}
+int_wt[["RNA"]] <- JoinLayers(int_wt[["RNA"]])
+DefaultAssay(int_wt) <- "RNA"
+int_wt <- NormalizeData(int_wt)
+int_wt$nitrate <- factor(int_wt$nitrate, levels = c("1mM", "10mM"))
+
+if (saverds) saveRDS(int_wt, file = paste0(results_dir, "int_wt_", database, "_", method, "_1.0.rds"))
+```
+
+#### Visualisation of Cell Types 
+
+```{r}
+if (!exists("int_wt")) {
+  int_wt <- readRDS(paste0(results_dir, "int_wt_",database,"_",method,"_1.0.rds"))
+}
+```
+
+```{r, fig.width = 8, fig.height = 4}
+celltype_int_levels <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Exodermis", "Cortex", "Endodermis", "Pericycle", "Procambium","Phloem&Procamb", "Phloem", "Xylem")
+int_wt@meta.data <- int_wt@meta.data %>% 
+  mutate(celltype_int = factor(ifelse(species == "Arabidopsis", celltype_v1.1, celltype_v1.0), levels = celltype_int_levels))
+
+Idents(int_wt) <- "celltype_int"
+levels(int_wt) <- celltype_int_levels
+
+celltype_colors <- c(
+  "Meristematic"     = "#F8766D",
+  "Root Cap"         = "#D89000",
+  "Atrichoblast"     = "#A3A500",
+  "Trichoblast"      = "#39B600",
+  "Cortex"           = "#E76BF3",
+  "Endodermis"       = "#9590FF",
+  "Pericycle"        = "#00B0F6",
+  "Procambium"       = "#00BFC4",
+  "Phloem"           = "#00C08B",
+  "Xylem"            = "#FF62BC",
+  # Tomato-specific
+  "Exodermis"        = "#c22f83",
+  "Phloem&Procamb"   = "#00BFC4"
+  
+)
+
+(DimPlot(subset(int_wt, subset = species == "Arabidopsis"), 
+         cols = celltype_colors, alpha = 0.5, 
+         label = T, label.box = T, repel = T) + 
+   ggtitle("Arabidopsis") +NoLegend()) +
+(DimPlot(subset(int_wt, subset = species == "Tomato"),
+         cols = celltype_colors, alpha = 0.5, 
+         label = T, label.box = T, repel = T) + 
+   ggtitle("Tomato") +NoLegend())
+```
+
+Highlight each cell type
+```{r}
+arab <- subset(int_wt, subset = species == "Arabidopsis")
+tomato <- subset(int_wt, subset = species == "Tomato")
+```
+
+
+```{r, fig.height=20, fig.width=7.2}
+umap_list <- list()
+
+celltype_colors_mod <- c(
+  "Meristematic"     = "#F8766D",
+  "Root Cap"         = "#D89000",
+  "Atrichoblast"     = "#A3A500",
+  "Trichoblast"      = "#39B600",
+  "Cortex"           = "#E76BF3",
+  "Endodermis"       = "#9590FF",
+  "Pericycle"        = "#00B0F6",
+  "Procambium"       = "#00BFC4",
+  "Phloem"           = "#00BFC4", #combine with Procambium
+  "Xylem"            = "#FF62BC",
+  # Tomato-specific
+  "Exodermis"        = "#c22f83",
+  "Phloem&Procamb"   = "#00BFC4"
+  
+)
+
+cellgroups_int <- list("Meristematic" = "Meristematic", 
+                    "Root Cap" = "Root Cap", 
+                    "Atrichoblast" = "Atrichoblast", 
+                    "Trichoblast" = "Trichoblast", 
+                    "Cortex" = c("Cortex", "Exodermis"),
+                    "Endodermis" = "Endodermis", 
+                    "Pericycle" = "Pericycle", 
+                    "PP" = c("Procambium", "Phloem&Procamb", "Phloem"),
+                    "Xylem" = "Xylem")
+
+for (i in 1:range(length(cellgroups_int))) {
+  group <- names(cellgroups_int)[i]
+  ct <- cellgroups_int[[i]]
+  
+  arab_ct <- intersect(ct, unique(arab$celltype_v1.1))
+  tomato_ct <- intersect(ct, unique(tomato$celltype_v1.0))
+  
+  Idents(arab) <- factor(
+    arab$celltype_v1.1,
+    levels = arab_ct
+  )
+  Idents(tomato) <- factor(
+    tomato$celltype_v1.0,
+    levels = tomato_ct
+  )
+  
+  umap_list[[paste0(group, "_At")]] <- DimPlot(
+    arab,
+    cols = c(setNames(celltype_colors_mod[arab_ct], arab_ct)),
+    alpha = 0.5
+  ) + NoLegend()
+  umap_list[[paste0(group, "_Sl")]] <- DimPlot(
+    tomato,
+    cols = c(setNames(celltype_colors_mod[tomato_ct], tomato_ct)),
+    alpha = 0.5
+  )
+}
+
+wrap_plots(umap_list, ncol = 2) 
+```
+
+Highlight only cortex, exo and endodermis
+```{r}
+Idents(arab) <- factor(
+  arab$celltype_v1.1,
+  levels = c("Cortex","Endodermis")
+)
+
+p1 <- DimPlot(
+  arab,
+  cols = c(
+    Cortex = "#E76BF3",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Arabidopsis")
+
+```
+
+
+```{r}
+Idents(tomato) <- factor(
+  tomato$celltype_v1.0,
+  levels = c("Cortex","Exodermis","Endodermis")
+)
+
+p2 <- DimPlot(
+  tomato,
+  cols = c(
+    Cortex = "#E76BF3",
+    Exodermis = "#a3296f",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Tomato")
+```
+
+
+```{r, fig.height=4, fig.width=7.7}
+(p1 + NoLegend()) + 
+  p2
+```
+
+Hightlight responsive cortex
+```{r, fig.height=4, fig.width=7.2}
+Idents(arab) <- factor(
+  recode(arab$celltype_v1.3,
+  "Endodermis_Res"   = "Endodermis",
+  "Endodermis_NonRes" = "Endodermis"),
+  levels = c("Cortex_Res","Cortex_NonRes","Endodermis")
+)
+
+p3 <- DimPlot(
+  arab,
+  cols = c(
+    Cortex_Res = "#de28ed",
+    Cortex_NonRes = "#f2b5f7",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Arabidopsis")
+
+
+(p3 + p2) + 
+  plot_layout(guides = "collect") &
+  theme(
+    legend.position = "top",
+    legend.text = element_text(size = 10),
+    legend.box = "horizontal",
+    legend.spacing.x = unit(0.2, "cm")
+  )
+```
+
+Bad integration. Abort. See comments in the same section of  1.0.Integration_Homology.Rmd
+
+### 3) Collapse by maximum expression
+
+For each homolog group, we select only the gene with the highest total expression (summed across all cells) and use that gene's expression profile to represent the entire group.
+
+
+```{r}
+method <- "max"
+database <- "ep"
+```
+
+```{r}
+# Select gene with maximum expression per group
+select_max_gene <- function(expr_matrix, orthology, gene_col) {
+  ortho_sub <- orthology %>% filter(.data[[gene_col]] %in% rownames(expr_matrix))
+  
+  # Calculate total expression per gene
+  total_expr <- setNames(
+    rowSums(expr_matrix),
+    rownames(expr_matrix)
+  )
+  
+  # For each group, find gene with maximum expression
+  ortho_sub_annotated <- ortho_sub %>%
+    mutate(
+      total_expr = total_expr[.data[[gene_col]]],
+      total_expr = ifelse(is.na(total_expr), 0, total_expr)
+    ) %>%
+    group_by(homolog_group) %>%
+    filter(total_expr == max(total_expr)) %>%
+    slice(1) %>%  # In case of ties, take first
+    ungroup()
+  
+  ortho_sub_annotated
+}
+
+# Get max gene per group for both species
+at_max_genes <- select_max_gene(at_counts, orthology_long_ep, "At_GeneID")
+sl_max_genes <- select_max_gene(sl_counts, orthology_long_ep, "Sl_GeneID")
+
+# Subset expression matrices to only max genes per group
+at_collapsed_max <- at_counts[at_max_genes$At_GeneID, ]
+rownames(at_collapsed_max) <- at_max_genes$homolog_group
+
+sl_collapsed_max <- sl_counts[sl_max_genes$Sl_GeneID, ]
+rownames(sl_collapsed_max) <- sl_max_genes$homolog_group
+
+# Keep only homolog groups present in both species
+shared_ogs <- intersect(rownames(at_collapsed_max), rownames(sl_collapsed_max))
+at_collapsed_max <- at_collapsed_max[shared_ogs, ]
+sl_collapsed_max <- sl_collapsed_max[shared_ogs, ]
+```
+
+```{r}
+# Create Seurat objects from max gene selection
+identical(colnames(at_collapsed_max), rownames(wt@meta.data))
+at_seurat <- CreateSeuratObject(
+  counts = at_collapsed_max,
+  meta.data = wt@meta.data
+)
+at_seurat <- split(at_seurat, at_seurat$sample)
+
+identical(colnames(sl_collapsed_max), rownames(int_tom@meta.data))
+sl_seurat <- CreateSeuratObject(
+  counts = sl_collapsed_max,
+  meta.data = int_tom@meta.data
+)
+sl_seurat <- split(sl_seurat, sl_seurat$sample)
+
+# Add species label
+at_seurat$species <- "Arabidopsis"
+sl_seurat$species <- "Tomato"
+
+# Merge and normalize
+merged_seurat <- merge(at_seurat, sl_seurat)
+rm(at_seurat, sl_seurat, at_max_genes, sl_max_genes, at_collapsed_max, sl_collapsed_max)
+```
+
+```{r}
+merged_seurat <- SCTransform(merged_seurat, verbose = FALSE)
+merged_seurat <- NormalizeData(merged_seurat)
+merged_seurat <- FindVariableFeatures(merged_seurat)
+merged_seurat <- ScaleData(merged_seurat)
+merged_seurat <- RunPCA(merged_seurat, verbose = FALSE)
+merged_seurat <- FindNeighbors(merged_seurat, dims = 1:30)
+merged_seurat <- FindClusters(merged_seurat, resolution = 1)
+merged_seurat <- RunUMAP(merged_seurat, dims = 1:30)
+
+p1 <- DimPlot(merged_seurat, reduction = "umap", group.by = "sample")
+p1
+```
+
+```{r}
+int_wt <- IntegrateLayers(object = merged_seurat, method = CCAIntegration, normalization.method = "SCT", verbose = TRUE)
+int_wt <- FindNeighbors(int_wt, dims = 1:30, reduction = "integrated.dr")
+int_wt <- FindClusters(int_wt, resolution = 1)
+int_wt <- RunUMAP(int_wt, dims = 1:30, reduction = "integrated.dr")
+
+p2 <- DimPlot(int_wt, reduction = "umap", group.by = "sample", alpha = 0.25)
+```
+
+```{r}
+(p1 + ggtitle("unintegrated")) +
+  (p2 + ggtitle("integrated")) + plot_layout(guides = "collect")
+```
+
+```{r}
+int_wt[["RNA"]] <- JoinLayers(int_wt[["RNA"]])
+DefaultAssay(int_wt) <- "RNA"
+int_wt <- NormalizeData(int_wt)
+int_wt$nitrate <- factor(int_wt$nitrate, levels = c("1mM", "10mM"))
+
+if (saverds) saveRDS(int_wt, file = paste0(results_dir, "int_wt_", database, "_", method, "_1.0.rds"))
+```
+#### Visualisation of Cell Types 
+
+```{r}
+if (!exists("int_wt")) {
+  int_wt <- readRDS(paste0(results_dir, "int_wt_",database,"_",method,"_1.0.rds"))
+}
+```
+
+```{r, fig.width = 8, fig.height = 4}
+celltype_int_levels <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Exodermis", "Cortex", "Endodermis", "Pericycle", "Procambium","Phloem&Procamb", "Phloem", "Xylem")
+int_wt@meta.data <- int_wt@meta.data %>% 
+  mutate(celltype_int = factor(ifelse(species == "Arabidopsis", celltype_v1.1, celltype_v1.0), levels = celltype_int_levels))
+
+Idents(int_wt) <- "celltype_int"
+levels(int_wt) <- celltype_int_levels
+
+celltype_colors <- c(
+  "Meristematic"     = "#F8766D",
+  "Root Cap"         = "#D89000",
+  "Atrichoblast"     = "#A3A500",
+  "Trichoblast"      = "#39B600",
+  "Cortex"           = "#E76BF3",
+  "Endodermis"       = "#9590FF",
+  "Pericycle"        = "#00B0F6",
+  "Procambium"       = "#00BFC4",
+  "Phloem"           = "#00C08B",
+  "Xylem"            = "#FF62BC",
+  # Tomato-specific
+  "Exodermis"        = "#c22f83",
+  "Phloem&Procamb"   = "#00BFC4"
+  
+)
+
+(DimPlot(subset(int_wt, subset = species == "Arabidopsis"), 
+         cols = celltype_colors, alpha = 0.5, 
+         label = T, label.box = T, repel = T) + 
+   ggtitle("Arabidopsis") +NoLegend()) +
+(DimPlot(subset(int_wt, subset = species == "Tomato"),
+         cols = celltype_colors, alpha = 0.5, 
+         label = T, label.box = T, repel = T) + 
+   ggtitle("Tomato") +NoLegend())
+```
+
+Highlight each cell type
+```{r}
+arab <- subset(int_wt, subset = species == "Arabidopsis")
+tomato <- subset(int_wt, subset = species == "Tomato")
+```
+
+
+```{r, fig.height=20, fig.width=7.2}
+umap_list <- list()
+
+celltype_colors_mod <- c(
+  "Meristematic"     = "#F8766D",
+  "Root Cap"         = "#D89000",
+  "Atrichoblast"     = "#A3A500",
+  "Trichoblast"      = "#39B600",
+  "Cortex"           = "#E76BF3",
+  "Endodermis"       = "#9590FF",
+  "Pericycle"        = "#00B0F6",
+  "Procambium"       = "#00BFC4",
+  "Phloem"           = "#00BFC4", #combine with Procambium
+  "Xylem"            = "#FF62BC",
+  # Tomato-specific
+  "Exodermis"        = "#c22f83",
+  "Phloem&Procamb"   = "#00BFC4"
+  
+)
+
+cellgroups_int <- list("Meristematic" = "Meristematic", 
+                    "Root Cap" = "Root Cap", 
+                    "Atrichoblast" = "Atrichoblast", 
+                    "Trichoblast" = "Trichoblast", 
+                    "Cortex" = c("Cortex", "Exodermis"),
+                    "Endodermis" = "Endodermis", 
+                    "Pericycle" = "Pericycle", 
+                    "PP" = c("Procambium", "Phloem&Procamb", "Phloem"),
+                    "Xylem" = "Xylem")
+
+for (i in 1:range(length(cellgroups_int))) {
+  group <- names(cellgroups_int)[i]
+  ct <- cellgroups_int[[i]]
+  
+  arab_ct <- intersect(ct, unique(arab$celltype_v1.1))
+  tomato_ct <- intersect(ct, unique(tomato$celltype_v1.0))
+  
+  Idents(arab) <- factor(
+    arab$celltype_v1.1,
+    levels = arab_ct
+  )
+  Idents(tomato) <- factor(
+    tomato$celltype_v1.0,
+    levels = tomato_ct
+  )
+  
+  umap_list[[paste0(group, "_At")]] <- DimPlot(
+    arab,
+    cols = c(setNames(celltype_colors_mod[arab_ct], arab_ct)),
+    alpha = 0.5
+  ) + NoLegend()
+  umap_list[[paste0(group, "_Sl")]] <- DimPlot(
+    tomato,
+    cols = c(setNames(celltype_colors_mod[tomato_ct], tomato_ct)),
+    alpha = 0.5
+  )
+}
+
+wrap_plots(umap_list, ncol = 2) 
+```
+
+Highlight only cortex, exo and endodermis
+```{r}
+Idents(arab) <- factor(
+  arab$celltype_v1.1,
+  levels = c("Cortex","Endodermis")
+)
+
+p1 <- DimPlot(
+  arab,
+  cols = c(
+    Cortex = "#E76BF3",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Arabidopsis")
+
+```
+
+
+```{r}
+Idents(tomato) <- factor(
+  tomato$celltype_v1.0,
+  levels = c("Cortex","Exodermis","Endodermis")
+)
+
+p2 <- DimPlot(
+  tomato,
+  cols = c(
+    Cortex = "#E76BF3",
+    Exodermis = "#a3296f",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Tomato")
+```
+
+
+```{r, fig.height=4, fig.width=7.7}
+(p1 + NoLegend()) + 
+  p2
+```
+
+Hightlight responsive cortex
+```{r, fig.height=4, fig.width=7.2}
+Idents(arab) <- factor(
+  recode(arab$celltype_v1.3,
+  "Endodermis_Res"   = "Endodermis",
+  "Endodermis_NonRes" = "Endodermis"),
+  levels = c("Cortex_Res","Cortex_NonRes","Endodermis")
+)
+
+p3 <- DimPlot(
+  arab,
+  cols = c(
+    Cortex_Res = "#de28ed",
+    Cortex_NonRes = "#f2b5f7",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Arabidopsis")
+
+
+(p3 + p2) + 
+  plot_layout(guides = "collect") &
+  theme(
+    legend.position = "top",
+    legend.text = element_text(size = 10),
+    legend.box = "horizontal",
+    legend.spacing.x = unit(0.2, "cm")
+  )
+```
+#### Expression of N responsive genes
+
+```{r}
+int_wt <- AddModuleScore(int_wt, features = list(nxt_og_ep), name = "nxt_root")
+```
+
+
+```{r}
+FeaturePlot(int_wt, features = "nxt_root1", split.by = "species", alpha = 0.5)
+```
+
+```{r, fig.height=7, fig.width=7.2}
+FeaturePlot(int_wt, features = c("cytotrace","nxt_root1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"), alpha = 0.5) +
+  plot_layout(ncol = 2) 
+```
+
+#### Expression of Cortex_Res markers
+
+```{r}
+int_wt <- AddModuleScore(int_wt, features = list(cor_res_og_ep), name = "cortex_res_markers")
+```
+
+```{r}
+FeaturePlot(int_wt, features = "cortex_res_markers1", split.by = "species", alpha = 0.5)
+```
+
+DE genes between res vs non-res cortex
+```{r}
+int_wt <- AddModuleScore(int_wt, features = list(cortex_de_sup_og_ep), name = "cortex_de_sup")
+```
+
+```{r}
+FeaturePlot(int_wt, features = "cortex_de_sup1", split.by = "species", alpha = 0.5)
+```
+
+
+```{r}
+rm(merged_seurat, int_wt)
+```
+
+### 4) Only consider one2one pairs
+
+For integration, we use only one-to-one ortholog pairs where each Arabidopsis gene maps to exactly one Tomato gene and vice versa. 
+
+```{r}
+method <- "one2one"
+database <- "ep"
+```
+
+```{r}
+# Build aggregation matrix (now with one2one pairs only)
+at_agg_o2o <- make_agg_matrix(at_counts, orthology_long_ep %>% filter(Sl_homology_type == 'ortholog_one2one'), "At_GeneID")
+sl_agg_o2o <- make_agg_matrix(sl_counts, orthology_long_ep %>% filter(Sl_homology_type == 'ortholog_one2one'), "Sl_GeneID")
+
+at_collapsed_o2o <- Matrix::t(Matrix::t(at_counts) %*% at_agg_o2o)  # OGs x cells
+sl_collapsed_o2o <- Matrix::t(Matrix::t(sl_counts) %*% sl_agg_o2o)  # OGs x cells
+```
+
+```{r}
+# Create Seurat objects from one2one matrices
+identical(colnames(at_collapsed_o2o), rownames(wt@meta.data))
+at_seurat <- CreateSeuratObject(
+  counts = at_collapsed_o2o,
+  meta.data = wt@meta.data
+)
+at_seurat <- split(at_seurat, at_seurat$sample)
+
+identical(colnames(sl_collapsed_o2o), rownames(int_tom@meta.data))
+sl_seurat <- CreateSeuratObject(
+  counts = sl_collapsed_o2o,
+  meta.data = int_tom@meta.data
+)
+sl_seurat <- split(sl_seurat, sl_seurat$sample)
+
+# Add species label
+at_seurat$species <- "Arabidopsis"
+sl_seurat$species <- "Tomato"
+
+# Merge and normalize
+merged_seurat <- merge(at_seurat, sl_seurat)
+rm(at_seurat, sl_seurat, at_agg_o2o, sl_agg_o2o, at_collapsed_o2o, sl_collapsed_o2o)
+```
+
+```{r}
+merged_seurat <- SCTransform(merged_seurat, verbose = FALSE)
+merged_seurat <- NormalizeData(merged_seurat)
+merged_seurat <- FindVariableFeatures(merged_seurat)
+merged_seurat <- ScaleData(merged_seurat)
+merged_seurat <- RunPCA(merged_seurat, verbose = FALSE)
+merged_seurat <- FindNeighbors(merged_seurat, dims = 1:30)
+merged_seurat <- FindClusters(merged_seurat, resolution = 1)
+merged_seurat <- RunUMAP(merged_seurat, dims = 1:30)
+
+p1 <- DimPlot(merged_seurat, reduction = "umap", group.by = "sample")
+p1
+```
+
+```{r}
+int_wt <- IntegrateLayers(object = merged_seurat, method = CCAIntegration, normalization.method = "SCT", verbose = TRUE)
+int_wt <- FindNeighbors(int_wt, dims = 1:30, reduction = "integrated.dr")
+int_wt <- FindClusters(int_wt, resolution = 1)
+int_wt <- RunUMAP(int_wt, dims = 1:30, reduction = "integrated.dr")
+
+p2 <- DimPlot(int_wt, reduction = "umap", group.by = "sample", alpha = 0.25)
+```
+
+```{r}
+(p1 + ggtitle("unintegrated")) +
+  (p2 + ggtitle("integrated")) + plot_layout(guides = "collect")
+```
+
+```{r}
+int_wt[["RNA"]] <- JoinLayers(int_wt[["RNA"]])
+DefaultAssay(int_wt) <- "RNA"
+int_wt <- NormalizeData(int_wt)
+int_wt$nitrate <- factor(int_wt$nitrate, levels = c("1mM", "10mM"))
+
+if (saverds) saveRDS(int_wt, file = paste0(results_dir, "int_wt_", database, "_", method, "_1.0.rds"))
+```
+#### Visualisation of Cell Types 
+
+```{r}
+if (!exists("int_wt")) {
+  int_wt <- readRDS(paste0(results_dir, "int_wt_",database,"_",method,"_1.0.rds"))
+}
+```
+
+```{r, fig.width = 8, fig.height = 4}
+celltype_int_levels <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Exodermis", "Cortex", "Endodermis", "Pericycle", "Procambium","Phloem&Procamb", "Phloem", "Xylem")
+int_wt@meta.data <- int_wt@meta.data %>% 
+  mutate(celltype_int = factor(ifelse(species == "Arabidopsis", celltype_v1.1, celltype_v1.0), levels = celltype_int_levels))
+
+Idents(int_wt) <- "celltype_int"
+levels(int_wt) <- celltype_int_levels
+
+celltype_colors <- c(
+  "Meristematic"     = "#F8766D",
+  "Root Cap"         = "#D89000",
+  "Atrichoblast"     = "#A3A500",
+  "Trichoblast"      = "#39B600",
+  "Cortex"           = "#E76BF3",
+  "Endodermis"       = "#9590FF",
+  "Pericycle"        = "#00B0F6",
+  "Procambium"       = "#00BFC4",
+  "Phloem"           = "#00C08B",
+  "Xylem"            = "#FF62BC",
+  # Tomato-specific
+  "Exodermis"        = "#c22f83",
+  "Phloem&Procamb"   = "#00BFC4"
+  
+)
+
+(DimPlot(subset(int_wt, subset = species == "Arabidopsis"), 
+         cols = celltype_colors, alpha = 0.5, 
+         label = T, label.box = T, repel = T) + 
+   ggtitle("Arabidopsis") +NoLegend()) +
+(DimPlot(subset(int_wt, subset = species == "Tomato"),
+         cols = celltype_colors, alpha = 0.5, 
+         label = T, label.box = T, repel = T) + 
+   ggtitle("Tomato") +NoLegend())
+```
+
+Highlight each cell type
+```{r}
+arab <- subset(int_wt, subset = species == "Arabidopsis")
+tomato <- subset(int_wt, subset = species == "Tomato")
+```
+
+
+```{r, fig.height=20, fig.width=7.2}
+umap_list <- list()
+
+celltype_colors_mod <- c(
+  "Meristematic"     = "#F8766D",
+  "Root Cap"         = "#D89000",
+  "Atrichoblast"     = "#A3A500",
+  "Trichoblast"      = "#39B600",
+  "Cortex"           = "#E76BF3",
+  "Endodermis"       = "#9590FF",
+  "Pericycle"        = "#00B0F6",
+  "Procambium"       = "#00BFC4",
+  "Phloem"           = "#00BFC4", #combine with Procambium
+  "Xylem"            = "#FF62BC",
+  # Tomato-specific
+  "Exodermis"        = "#c22f83",
+  "Phloem&Procamb"   = "#00BFC4"
+  
+)
+
+cellgroups_int <- list("Meristematic" = "Meristematic", 
+                    "Root Cap" = "Root Cap", 
+                    "Atrichoblast" = "Atrichoblast", 
+                    "Trichoblast" = "Trichoblast", 
+                    "Cortex" = c("Cortex", "Exodermis"),
+                    "Endodermis" = "Endodermis", 
+                    "Pericycle" = "Pericycle", 
+                    "PP" = c("Procambium", "Phloem&Procamb", "Phloem"),
+                    "Xylem" = "Xylem")
+
+for (i in 1:range(length(cellgroups_int))) {
+  group <- names(cellgroups_int)[i]
+  ct <- cellgroups_int[[i]]
+  
+  arab_ct <- intersect(ct, unique(arab$celltype_v1.1))
+  tomato_ct <- intersect(ct, unique(tomato$celltype_v1.0))
+  
+  Idents(arab) <- factor(
+    arab$celltype_v1.1,
+    levels = arab_ct
+  )
+  Idents(tomato) <- factor(
+    tomato$celltype_v1.0,
+    levels = tomato_ct
+  )
+  
+  umap_list[[paste0(group, "_At")]] <- DimPlot(
+    arab,
+    cols = c(setNames(celltype_colors_mod[arab_ct], arab_ct)),
+    alpha = 0.5
+  ) + NoLegend()
+  umap_list[[paste0(group, "_Sl")]] <- DimPlot(
+    tomato,
+    cols = c(setNames(celltype_colors_mod[tomato_ct], tomato_ct)),
+    alpha = 0.5
+  )
+}
+
+wrap_plots(umap_list, ncol = 2) 
+```
+
+Highlight only cortex, exo and endodermis
+```{r}
+Idents(arab) <- factor(
+  arab$celltype_v1.1,
+  levels = c("Cortex","Endodermis")
+)
+
+p1 <- DimPlot(
+  arab,
+  cols = c(
+    Cortex = "#E76BF3",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Arabidopsis")
+
+```
+
+
+```{r}
+Idents(tomato) <- factor(
+  tomato$celltype_v1.0,
+  levels = c("Cortex","Exodermis","Endodermis")
+)
+
+p2 <- DimPlot(
+  tomato,
+  cols = c(
+    Cortex = "#E76BF3",
+    Exodermis = "#a3296f",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Tomato")
+```
+
+
+```{r, fig.height=4, fig.width=7.7}
+(p1 + NoLegend()) + 
+  p2
+```
+
+Hightlight responsive cortex
+```{r, fig.height=4, fig.width=7.2}
+Idents(arab) <- factor(
+  recode(arab$celltype_v1.3,
+  "Endodermis_Res"   = "Endodermis",
+  "Endodermis_NonRes" = "Endodermis"),
+  levels = c("Cortex_Res","Cortex_NonRes","Endodermis")
+)
+
+p3 <- DimPlot(
+  arab,
+  cols = c(
+    Cortex_Res = "#de28ed",
+    Cortex_NonRes = "#f2b5f7",
+    Endodermis = "#00BFC4"
+  ),
+  alpha = 0.5
+) +
+  ggtitle("Arabidopsis")
+
+
+(p3 + p2) + 
+  plot_layout(guides = "collect") &
+  theme(
+    legend.position = "top",
+    legend.text = element_text(size = 10),
+    legend.box = "horizontal",
+    legend.spacing.x = unit(0.2, "cm")
+  )
+```
+#### Expression of N responsive genes
+
+```{r}
+int_wt <- AddModuleScore(int_wt, features = list(nxt_og_ep), name = "nxt_root")
+```
+
+
+```{r}
+FeaturePlot(int_wt, features = "nxt_root1", split.by = "species", alpha = 0.5)
+```
+
+```{r, fig.height=7, fig.width=7.2}
+FeaturePlot(int_wt, features = c("cytotrace","nxt_root1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"), alpha = 0.5) +
+  plot_layout(ncol = 2) 
+```
+
+#### Expression of Cortex_Res markers
+
+```{r}
+int_wt <- AddModuleScore(int_wt, features = list(cor_res_og_ep), name = "cortex_res_markers")
+```
+
+```{r}
+FeaturePlot(int_wt, features = "cortex_res_markers1", split.by = "species", alpha = 0.5)
+```
+
+DE genes between res vs non-res cortex
+```{r}
+int_wt <- AddModuleScore(int_wt, features = list(cortex_de_sup_og_ep), name = "cortex_de_sup")
+```
+
+```{r}
+FeaturePlot(int_wt, features = "cortex_de_sup1", split.by = "species", alpha = 0.5)
+```
+
+```{r}
+rm(merged_seurat, int_wt)
+```
+

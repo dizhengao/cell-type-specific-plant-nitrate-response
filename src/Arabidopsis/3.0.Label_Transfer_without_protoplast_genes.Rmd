@@ -1,0 +1,111 @@
+---
+title: "3.0. Label Transfer from Shahan2022 Root Atlas to integrated dataset with protoplast genes removed"
+author: "ZD"
+date: "`r format(Sys.time(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE)
+```
+
+Aim:
+
+Label transfer from reference Seurat object Shahan2022 Root atlas with developmental stages re-annotated according to Nolan2023.
+
+Input:
+
+1. Filtered, integrated, doublet-removed Seurat object:
+  * `int_arab_seurat_1.0_pr`
+2. Shanhan2022 Root atlas Seurat object as reference for label transfer, developmental stages re-annotated according to Nolan2023:
+  * Shahan2022: GSE152766_Root_Atlas_seu4.rds.gz
+  * Nolan2023: https://github.com/tmnolan/Brassinosteroid-gene-regulatory-networks-at-cellular-resolution/blob/main/Atlas_dev_stage_reannotation.ipynb
+
+Output:
+
+* Label transferred Seurat object:
+  * `int_arab_transfer_pr_3.0.rds`
+  
+
+## 0. Load libraries
+
+```{r }
+library(Seurat)
+library(tidyverse)
+library(patchwork)
+library(knitr)
+
+saverds <- TRUE
+```
+
+
+## 1. Label transfer
+
+Load reference Seurat object Root_Atlas_seu4_reannotated, which is based on the initial root atlas by Shahan2022 then dev stage re-annotate as in Nolan2023. See `Atlas_dev_stage_reannotation.Rmd` for details.
+
+```{r shahan2022_col0, fig.width=8, fig.height=6}
+shahan <- readRDS("../../references/Root_Atlas_seu4_reannotated.rds")
+
+(DimPlot(shahan, group.by = "celltype.anno", label = T, label.box = T, repel = T) + NoLegend()) +
+  (DimPlot(shahan, group.by = "time.anno.Li", label = T, label.box = T, repel = T) + NoLegend())
+
+```
+
+```{r prepare}
+int_arab <- readRDS(file = paste0("../../results/int_arab_seurat_1.0_pr.rds")) 
+DefaultAssay(int_arab) <- "SCT"
+
+DimPlot(int_arab, group.by = 'seurat_clusters',label = TRUE)
+```
+
+### transfer label 
+
+```{r, labelTransfer_res, fig.width=10, fig.height=10}
+int_arab.transfer  <- int_arab
+
+# `FindTransferAnchors` is used to find anchors between reference and query datasets. Only run once.
+anchors <- FindTransferAnchors(reference = shahan,
+                               query = int_arab.transfer,
+                               normalization.method="SCT",
+                               reference.reduction = "pca")
+
+# Then `TransferData` is used to transfer "labels" (a column in the metadata) from the reference to the query. This will be done for each metadata field.
+## cell types
+predictions <- TransferData(anchorset = anchors, refdata = shahan$celltype.anno)
+int_arab.transfer <- AddMetaData(object = int_arab.transfer, metadata = predictions)
+int_arab.transfer@meta.data$celltype.shahan <- int_arab.transfer@meta.data$predicted.id
+
+## developmental stages
+predictions <- TransferData(anchorset = anchors, refdata = shahan$time.anno.Li)
+int_arab.transfer <- AddMetaData(object = int_arab.transfer, metadata = predictions)
+int_arab.transfer@meta.data$time.anno.Li <- int_arab.transfer@meta.data$predicted.id
+
+(DimPlot(int_arab.transfer,group.by = "celltype.shahan",label = T,label.box = T,repel = T) +NoLegend()) +
+  (DimPlot(int_arab.transfer,group.by = "time.anno.Li",label = T,label.box = T,repel = T) +NoLegend())
+```
+
+post-processing and save
+```{r, save_labelTransfer}
+# join layers and normalize RNA assay, not relevant to this analysis but for future use
+int_arab.transfer[["RNA"]] <- JoinLayers(int_arab.transfer[["RNA"]])
+DefaultAssay(int_arab.transfer) <- "RNA"
+int_arab.transfer <- NormalizeData(int_arab.transfer)
+DefaultAssay(int_arab.transfer) <- "SCT"
+
+if (saverds){
+  saveRDS(int_arab.transfer, file = paste0("../../results/int_arab_transfer_pr_3.0.rds"))
+}
+
+```

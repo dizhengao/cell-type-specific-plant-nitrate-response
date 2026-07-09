@@ -1,0 +1,183 @@
+---
+title: "3.0 Cytotrace calculation"
+author: "ZD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE, dpi = 150)
+```
+
+Aim:
+
+Run [Cytotrace](https://cytotrace.stanford.edu) to calculate developmental scores.
+
+Input:
+
+- Filtered, integrated, doublet-removed seurat objects:
+  - `tom_annotated_2.0.rds`
+
+## 0. Load libraries
+
+```{r}
+suppressMessages({
+  library(Seurat)
+  library(knitr)
+  library(patchwork)
+  library(CytoTRACE)
+  library(tidyverse)
+})
+
+source('../Functions.R')
+# use classic theme and set transparent background
+theme_set(
+  theme_classic() +
+  theme(
+    panel.background = element_rect(fill = "transparent", colour = NA),
+    plot.background = element_rect(fill = "transparent", colour = NA),
+    legend.background = element_rect(fill = "transparent", colour = NA),
+    legend.box.background = element_rect(fill = "transparent", colour = NA)
+  )
+)
+
+# Set parameters
+saverds <- TRUE
+alpha <- 0.05
+padj_cutoff <- 0.05
+log2fc_cutoff <- 1
+venn_cols <- c("#ea7d90", "#bae3f4","#fabf01", "#82c785")
+results_dir <- "../../results/"
+ref_dir <- "../../references/"
+saverds <- FALSE
+anno_version <- "celltype_v1.0"
+
+# Define sample and cell type orders
+samples_order <- c("Tomato_1mM_1", "Tomato_1mM_2", "Tomato_10mM_1", "Tomato_10mM_2")
+celltype_levels <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Exodermis",
+    "Cortex", "Endodermis", "Pericycle", "Phloem&Procamb", "Xylem")
+
+int_tom <- readRDS(file = paste0(results_dir, "tom_annotated_2.0.rds"))
+Idents(int_tom) <- anno_version
+levels(int_tom) <- celltype_levels
+DefaultAssay(int_tom) <- "RNA"
+```
+
+## 1. Split by genotype and run CytoTRACE separately
+
+```{r}
+# Extract matrix for CytoTRACE
+srt_matrix <- LayerData(int_tom, assay = "RNA", layer = "data") %>% 
+  as.matrix()
+
+# Data validation and cleaning
+srt_matrix <- srt_matrix[!is.na(rowSums(srt_matrix)), ]
+srt_matrix <- srt_matrix[, !is.na(colSums(srt_matrix))]
+srt_matrix[is.infinite(srt_matrix)] <- 0
+
+# Basic filtering
+min_cells <- 5  # Reduce threshold for smaller subsets
+min_genes <- 200
+gene_counts <- rowSums(srt_matrix > 0)
+cell_counts <- colSums(srt_matrix > 0)
+srt_matrix <- srt_matrix[gene_counts >= min_cells, cell_counts >= min_genes]
+
+cat("Matrix dimensions after filtering:", nrow(srt_matrix), "x", ncol(srt_matrix), "\n")
+
+# Run CytoTRACE
+
+results <- CytoTRACE(srt_matrix, enableFast = TRUE, ncores = 8)
+
+# Extract scores and store with cell names
+scores <- results$CytoTRACE
+
+```
+
+## 2. Add scores to metadata
+
+```{r}
+# Match scores to original object cell order
+all_cell_names <- colnames(int_tom)
+cytotrace_scores_ordered <- scores[match(all_cell_names, names(scores))]
+
+# Check how many cells got scores
+cells_with_scores <- sum(!is.na(cytotrace_scores_ordered))
+total_cells <- length(all_cell_names)
+cat("Cells with CytoTRACE scores:", cells_with_scores, "/", total_cells, 
+    "(", round(cells_with_scores/total_cells*100, 1), "%)\n")
+
+# Add to metadata
+int_tom <- AddMetaData(int_tom, 
+                                cytotrace_scores_ordered, 
+                                col.name = "cytotrace")
+
+
+if (saverds) {
+  saveRDS(int_tom, paste0(results_dir, "tom_cytotrace_3.0.rds"))
+}
+```
+
+## 3. Correlation with developmental annotations and markers
+
+```{r, fig.height=4, fig.width=4.5}
+dev <- readxl::read_excel("../../references/Markers_Curated.xlsx", sheet = "Tomato") %>% 
+  filter(CellType == "Meristem")
+
+plot_data <- FetchData(int_tom, vars = c("cytotrace", dev$GeneID), layer = "data", assay = "RNA") %>%
+    pivot_longer(cols = all_of(dev$GeneID), names_to = "gene", values_to = "expression") %>%
+    mutate(bin = ntile(cytotrace, 20)) %>%
+    group_by(bin, gene) %>%
+    summarise(cytotrace = mean(cytotrace), mean_expr = mean(expression, na.rm = TRUE),
+        sd_expr = sd(expression, na.rm = TRUE), n = n(), se_expr = sd_expr/sqrt(n),
+        .groups = "drop") %>%
+    left_join(dev %>%
+        select(GeneID, GeneName), by = c(gene = "GeneID")) %>%
+    mutate(gene = ifelse(!is.na(GeneName), GeneName, gene))
+
+# --- Plot mean ± SE ---
+ggplot(plot_data, aes(x = cytotrace, y = mean_expr, color = gene)) + 
+  geom_line(size = 1) +
+  geom_ribbon(aes(ymin = mean_expr - se_expr, ymax = mean_expr + se_expr, fill = gene),
+        alpha = 0.2, color = NA) + 
+  facet_wrap(~gene, scales = "free_y") + 
+  labs(x = "CytoTRACE score (binned)", y = "Avg expression ± SE") + 
+  theme(legend.position = "none")
+```
+
+
+```{r, fig.height=3.5, fig.width=4}
+# By cell type
+Idents(int_tom) <- anno_version
+VlnPlot(int_tom, "cytotrace", 
+        pt.size = 0.05, alpha = 0.05) + 
+  NoLegend() + 
+  ggtitle("CytoTRACE by Cell Type")
+
+```
+
+## 4. Visualisation of CytoTRACE score distribution
+
+```{r, fig.height=7, fig.width=7.2}
+p1 <- FeaturePlot(int_tom, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5)
+p2 <- DimPlot(int_tom, label = TRUE, repel = TRUE, label.box = TRUE, alpha = 0.5) + NoLegend()
+p3 <- DimPlot(int_tom, group.by = "seurat_clusters", label = TRUE, repel = TRUE, label.box = TRUE, alpha = 0.5) + NoLegend()
+p1 + p2 + p3 + plot_layout(ncol = 2)
+```
+
+## sessionInfo
+
+```{r}
+sessionInfo()
+```
+

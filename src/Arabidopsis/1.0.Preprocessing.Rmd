@@ -1,0 +1,970 @@
+---
+title: "1.0. Preprocessing of Arabidopsis scRNAseq samples"
+author: "ZD"
+date: "`r format(Sys.time(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE)
+```
+
+
+Main steps:
+
+1.  Import 10X filtered matrix.
+2.  Merge all samples into one Seurat object.
+3.  Exploration of sample metrics.
+4.  Remove doublets.
+5.  Compare sample variations.
+6.  Integrate samples.
+
+Input:
+
+1.  Cellranger results from Arabidopsis sc dataset.
+2.  Multiplet percentage estimation (from 10x documentation).
+3.  Protoplasting-affected genes (from Denyer et al., 2019)
+
+Output:
+
+-   Number of cells and genes: `1.Processing.xlsx`
+-   Doublet stats: `doublet_arab_stats.xlsx`
+-   Filtered, doublet-removed, integrated Seurat object:
+    -   protoplasting-affected genes retained: `int_arab_seurat_1.0.rds`
+    -   protoplasting-affected genes removed: `int_arab_seurat_1.0_pr.rds`
+
+## 0. Load libraries
+
+```{r, warning=FALSE, message=FALSE}
+library(Seurat)
+library(tidyverse)
+library(patchwork)
+library(knitr)
+library(DoubletFinder)
+options(future.globals.maxSize = +Inf) #Integration and DoubletFinder requires large memory
+
+genotype_order <- c("Col0", "anac032", "nlp7")
+
+samples_order <- c("Col0_1mM_1", "Col0_1mM_2", "Col0_10mM_1", "Col0_10mM_2", "anac032_1mM_1", "anac032_1mM_2", "anac032_10mM_1", "anac032_10mM_2",  "nlp7_1mM_2", "nlp7_10mM_1", "nlp7_10mM_2")
+
+protoplast <- readxl::read_excel("../../references/Markers.xlsx", sheet = "Protoplast_denyer2019S1") %>%
+  dplyr::filter(q_value < 0.05 & abs(Log2FC) > 2)
+
+version  <- "v4"
+saverds <- TRUE
+
+```
+
+## 1. Import & Merge
+
+```{r}
+cellranger_topdir <- "../../data/2024/"
+
+samples_2024  <- c("ANAC0321mM1", "ANAC0321mM2", "ANAC03210mM1", "ANAC03210mM2", "Col01mM_repeat1", "Col01mM2", "Col010mM1", "Col010mM2", "NLP71mM2", "NLP710mM1", "NLP710mM2")
+
+samples_rename_2024 <- c("anac032_1mM_1", "anac032_1mM_2", "anac032_10mM_1", "anac032_10mM_2", "Col0_1mM_1", "Col0_1mM_2", "Col0_10mM_1", "Col0_10mM_2", "nlp7_1mM_2", "nlp7_10mM_1", "nlp7_10mM_2")
+
+seurat_list  <- list()
+for (i in 1:length(samples_2024)) {
+  cellranger_dir <- paste0(cellranger_topdir, samples_2024[i])
+  print(paste0('Loading ', samples_2024[i], ' from: ', cellranger_dir))
+  seurat_data <- Read10X(data.dir = cellranger_dir)
+  seurat_obj = CreateSeuratObject(counts = seurat_data, project = samples_rename_2024[i])
+  seurat_list[[samples_rename_2024[i]]] <- seurat_obj
+  print("done")
+}
+
+```
+
+### merge all
+
+```{r merge-samples}
+# Merge results from all samples into one Seurat object
+samples_all <- samples_rename_2024
+
+if (identical(names(seurat_list), samples_all)) {
+  print("All samples are loaded")
+} else {
+  warning("Some samples are missing")
+}
+
+merged_seurat <- merge(x = seurat_list[[1]],
+                       y = seurat_list[-1],
+                       add.cell.id = samples_all)
+
+rm(seurat_list) #remove the list to save memory
+
+# remove 'gene:xxxx' prefix in the feature names
+rownames(merged_seurat) <- gsub("gene:", "", rownames(merged_seurat))
+
+# Compute mito and plastid RNA ratio
+metadata <- merged_seurat@meta.data %>% 
+  dplyr::mutate(
+    mitoPer = PercentageFeatureSet(object = merged_seurat, pattern = "^ATMG"),
+    pdPer = PercentageFeatureSet(object = merged_seurat, pattern = "^ATCG")
+  ) %>%
+  dplyr::mutate(
+    mitoRatio = mitoPer / 100,
+    pdRatio = pdPer / 100
+  ) %>% 
+  dplyr::mutate(nonnucleus = mitoPer + pdPer)
+
+# Add sample, cell and nitrate information
+
+metadata <- metadata %>% 
+  dplyr::mutate(row_name = rownames(.)) %>% 
+  separate(row_name,sep = "_",into = c("genotype", "nitrate", "rep", "cell")) %>% 
+  dplyr::rename(sample = orig.ident) %>% 
+  dplyr::mutate(nitrate = factor(nitrate, levels = c("1mM", "10mM")),
+         genotype = factor(genotype, levels = genotype_order),
+         sample = factor(sample, levels = samples_order))
+
+#print basic metadata info
+print(head(metadata))
+
+print(unique(metadata$sample))
+
+print(unique(metadata$genotype))
+
+print(unique(metadata$nitrate))
+
+print(unique(metadata$rep))
+
+print(dim(metadata))
+
+# Add metadata back to Seurat object
+merged_seurat@meta.data <- metadata
+
+Idents(merged_seurat) <- "sample"
+levels(merged_seurat) <- samples_order
+```
+
+## 2. Explore sample information
+
+```{r counts-vlnplot, fig.width=8, fig.height=7}
+vln1 <- VlnPlot(merged_seurat, features = c("nFeature_RNA", "nCount_RNA"),ncol = 2, pt.size = 0) & 
+  xlab("") &
+  scale_y_log10(labels = scales::comma) & 
+  theme(axis.text.x = element_blank())
+
+vln2 <- VlnPlot(merged_seurat, features = c('mitoPer','pdPer'),ncol = 2,same.y.lims = TRUE, pt.size = 0) &
+  xlab("") &
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+vln1/vln2 
+
+```
+
+```{r distribution-sample, fig.width=8, fig.height=5}
+# Visualize the number of cell counts per sample
+p0 <- merged_seurat@meta.data %>% 
+  ggplot(aes(color=sample, x=sample, fill=sample)) + 
+  geom_bar(alpha = 0.2) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) +
+  scale_y_continuous(expand = c(0, 0), limits = c(0,NA)) +
+  xlab("") +
+  ggtitle("Number of Cells")
+
+# Visualize the number UMIs/transcripts per cell
+p1 <- merged_seurat@meta.data %>% 
+  ggplot(aes(color=sample, x=nCount_RNA, fill= sample, ..count..)) + 
+  geom_density(alpha = 0.2) + 
+  scale_x_log10(labels = scales::comma) + 
+  theme_classic() +
+  ylab("Cell counts") +
+  xlab("") +
+  ggtitle("nUMI distribution") +
+  scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+# Visualize the distribution of genes detected per cell 
+p2 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=sample, x=nFeature_RNA, fill= sample, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+  	scale_x_log10(labels = scales::comma) +
+    ylab("Cell counts") + 
+    ggtitle("nGene distribution") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA)) +
+    xlab("") 
+
+# Visualize the distribution of mitoPer per cell 
+p3 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=sample, x=mitoPer, fill= sample, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+  	scale_x_log10(labels = scales::label_percent(accuracy=0.01,scale=1), limits = c(0.01,NA)) +
+    xlab("") +
+    ylab("Cell counts") +
+    ggtitle("Mito Percentage") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+# Visualize the distribution of mitoPer per cell 
+p4 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=sample, x=pdPer, fill= sample, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+  	scale_x_log10(labels = scales::label_percent(accuracy=0.01,scale=1), limits = c(0.01,NA)) +
+    xlab("")+
+    ylab("Cell counts") +
+    ggtitle("Plastid Percentage") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+# Visualize the distribution of non-nucleus ratio per cell 
+p5 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=sample, x=nonnucleus, fill= sample, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+  	scale_x_log10(labels = scales::label_percent(accuracy=0.01,scale=1), limits = c(0.01,NA)) +
+    ylab("Cell counts") + 
+  	xlab("") +
+    ggtitle("Mito&Plastid") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+stats_sample <- p0 + p1 + p2 + p3 + p4 + p5 
+stats_sample & theme(legend.position = "none")
+```
+
+Check distribution of percentage of mitochondria and plastid reads in an interactive session.
+
+```{r interactive-plot, fig.width=7}
+
+plotly::ggplotly(p5)
+```
+
+Check distribution of reads by genotypes/species.
+
+```{r distribution-genotype, fig.width=8, fig.height=5}
+
+# Visualize the number of cell counts per sample
+p0 <- merged_seurat@meta.data %>% 
+  ggplot(aes(color=genotype, x=genotype, fill=genotype)) + 
+  geom_bar(alpha = 0.2) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) +
+  xlab("") +
+  scale_y_continuous(expand = c(0, 0), limits = c(0,NA)) +
+  ggtitle("Number of Cells")
+
+# Visualize the number UMIs/transcripts per cell
+p1 <- merged_seurat@meta.data %>% 
+  ggplot(aes(color=genotype, x=nCount_RNA, fill= genotype, ..count..)) + 
+  geom_density(alpha = 0.2) + 
+  scale_x_log10(labels = scales::comma) + 
+  theme_classic() +
+  ylab("Cell counts") +
+  xlab("") +
+  ggtitle("nUMI distribution") +
+  scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+# Visualize the distribution of genes detected per cell 
+p2 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=genotype, x=nFeature_RNA, fill= genotype, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+    scale_x_log10(labels = scales::comma) +
+    ylab("Cell counts") + 
+    ggtitle("nGene distribution") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA)) +
+    xlab("") 
+
+# Visualize the distribution of mitoPer per cell 
+p3 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=genotype, x=mitoPer, fill= genotype, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+    scale_x_log10(labels = scales::label_percent(accuracy=0.01,scale=1), limits = c(0.01,NA)) +
+    xlab("") +
+    ylab("Cell counts") +
+    ggtitle("Mito Percentage") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+# Visualize the distribution of mitoPer per cell 
+p4 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=genotype, x=pdPer, fill= genotype, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+    scale_x_log10(labels = scales::label_percent(accuracy=0.01,scale=1), limits = c(0.01,NA)) +
+    xlab("")+
+    ylab("Cell counts") +
+    ggtitle("Plastid Percentage") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+# Visualize the distribution of non-nucleus ratio per cell 
+p5 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=genotype, x=nonnucleus, fill= genotype, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+    scale_x_log10(labels = scales::label_percent(accuracy=0.01,scale=1), limits = c(0.01,NA)) +
+    ylab("Cell counts") + 
+  	xlab("") +
+    ggtitle("Mito&Plastid") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+stats_genotype <- p0 + p1 + p2 + p3 + p4 + p5 
+stats_genotype & theme(legend.position = "none")
+```
+
+Check UMIs of anac032 cells with high mito reads.
+
+```{r anac032-mito, fig.width=4}
+
+merged_seurat@meta.data %>% 
+  filter(genotype == "anac032") %>% 
+  mutate(Mito_Percentage = ifelse(mitoPer < 10, "<10%", ">10%")) %>%
+  ggplot(aes(color=Mito_Percentage, x=nCount_RNA, fill= Mito_Percentage, ..count..)) + 
+  geom_density(alpha = 0.2) + 
+  scale_x_log10(labels = scales::comma) + 
+  theme_classic() +
+  ylab("Cell counts") +
+  theme(plot.title = element_text(hjust=0.5, face="bold"),
+        axis.text.x = element_text(vjust = 0.5, hjust=0.5)) +
+  xlab("") +
+  ggtitle("nUMI distribution") +
+  scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+```
+
+## 3. Filtering
+
+Filter out low quality cells and lowly expressed genes using selected thresholds.
+
+### 3.1 Cells
+
+Criteria for filtering cells: keep cells with UMIs >= 300, detected genes between 300 to 10,000, and less than 10% organellar (mitochondrion and plastid) reads.
+
+```{r}
+nCount_RNA_lowlimit <- 300
+nFeature_RNA_lowlimit <- 300
+nFeature_RNA_uplimit <- 10000
+nonnucleus_uplimit_arab <- 10
+```
+
+```{r distribution-genotype-filter, fig.width=8, fig.height=5}
+# Visualize the number of cell counts per sample
+p0 <- merged_seurat@meta.data %>% 
+  ggplot(aes(color=genotype, x=genotype, fill=genotype)) + 
+  geom_bar(alpha = 0.2) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) +
+  scale_y_continuous(expand = c(0, 0), limits = c(0,NA)) +
+  xlab("") +
+  ggtitle("Number of Cells")
+
+# Visualize the number UMIs/transcripts per cell
+p1 <- merged_seurat@meta.data %>% 
+  ggplot(aes(color=genotype, x=nCount_RNA, fill= genotype, ..count..)) + 
+  geom_density(alpha = 0.2) + 
+  scale_x_log10(labels = scales::comma) + 
+  theme_classic() +
+  ylab("Cell counts") +
+  geom_vline(xintercept = nCount_RNA_lowlimit,linetype = 'dotted', col = 'red') +
+  xlab("") +
+  ggtitle("nUMI distribution") +
+  scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+# Visualize the distribution of genes detected per cell 
+p2 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=genotype, x=nFeature_RNA, fill= genotype, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+    scale_x_log10(labels = scales::comma) +
+    ylab("Cell counts") + 
+    geom_vline(xintercept = nFeature_RNA_uplimit,linetype = 'dotted', col = 'red')+
+    ggtitle("nGene distribution") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA)) +
+    xlab("") 
+
+# Visualize the distribution of mitoPer per cell 
+p3 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=genotype, x=mitoPer, fill= genotype, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+    scale_x_log10(labels = scales::label_percent(accuracy=0.01,scale=1), limits = c(0.01,NA)) +
+    xlab("") +
+    ylab("Cell counts") +
+    ggtitle("Mito Percentage") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+# Visualize the distribution of mitoPer per cell 
+p4 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=genotype, x=pdPer, fill= genotype, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+    scale_x_log10(labels = scales::label_percent(accuracy=0.01,scale=1), limits = c(0.01,NA)) +
+    xlab("")+
+    ylab("Cell counts") +
+    ggtitle("Plastid Percentage") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+# Visualize the distribution of non-nucleus ratio per cell 
+p5 <- merged_seurat@meta.data %>% 
+  	ggplot(aes(color=genotype, x=nonnucleus, fill= genotype, ..count..)) + 
+  	geom_density(alpha = 0.2) + 
+  	theme_classic() +
+    scale_x_log10(labels = scales::label_percent(accuracy=0.01,scale=1), limits = c(0.01,NA)) +
+    ylab("Cell counts") + 
+  	xlab("") +
+    geom_vline(xintercept = nonnucleus_uplimit_arab,linetype = 'dotted', col = 'red') +
+    ggtitle("Mito&Plastid") +
+    scale_y_continuous(expand = c(0, 0), limits = c(0,NA))
+
+stats_genotype_filter <- p0 + p1 + p2 + p3 + p4 + p5 
+stats_genotype_filter & theme(legend.position = "none")
+```
+
+```{r filtering}
+merged_seurat@meta.data <- merged_seurat@meta.data %>% 
+  mutate(keep = ifelse(
+    (nonnucleus < nonnucleus_uplimit_arab) & 
+    (nCount_RNA > nCount_RNA_lowlimit) &
+    (nFeature_RNA > nFeature_RNA_lowlimit) & 
+    (nFeature_RNA < nFeature_RNA_uplimit), "Y", "N"))
+
+filtered_seurat <- subset(x = merged_seurat, 
+                          subset = keep == "Y")
+
+dim(filtered_seurat)
+```
+
+Number of cells before and after filtering.
+
+```{r cell-count-comparison, results='asis'}
+x <- merged_seurat@meta.data %>%
+  group_by(sample) %>% 
+  summarise(n = n())
+
+y <- filtered_seurat@meta.data %>%
+  group_by(sample) %>% 
+  summarise(n = n())
+
+filter_cells_tab <- merge(x,y, by = 'sample', suffixes = c('.before','.after')) %>% 
+  separate(sample, sep = "_", into = c("genotype", "nitrate", "rep"), remove = FALSE)
+
+print(filter_cells_tab)
+```
+
+### 3.2 Genes
+
+-   Remove mitochondrion and plastid genes.
+-   Keep or remove protoplasting-affected genes
+
+Number of genes:
+
+```{r}
+allgenes <- rownames(filtered_seurat)
+
+species <- "Arabidopsis"
+n.All.Genes <- length(allgenes)
+
+n.nucleus.Genes <- length(allgenes[grepl("^AT[1-5]G", allgenes)])
+
+n.Mito.Genes <- length(allgenes[grepl("^ATMG", allgenes)])
+
+n.Pd.Genes <- length(allgenes[grepl("^ATCG", allgenes)])
+
+n.Protoplast.Genes <- length(protoplast$GeneID[protoplast$GeneID %in% allgenes])
+
+gene_tab <- data.frame("Species" = species, "All" = n.All.Genes, "Nucleus" = n.nucleus.Genes, "Mitochondrion" = n.Mito.Genes, "Plastid" = n.Pd.Genes, "Protoplast" = n.Protoplast.Genes)
+
+print(gene_tab)
+```
+
+Remove mitochondrion and plastid genes from the analysis. Keep or remove protoplast-affected genes from the analysis.
+
+```{r}
+nucleus_genes <- allgenes[grepl("^AT[1-5]G", allgenes)]
+
+filtered_seurat <- subset(x = filtered_seurat, features = nucleus_genes)
+
+# save a version with protoplasting-affected genes removed (_pr)
+filtered_seurat_pr <- subset(x = filtered_seurat, features = rownames(filtered_seurat)[!rownames(filtered_seurat) %in% protoplast$GeneID])
+```
+
+Save data in this section
+
+```{r}
+if (saverds) saveRDS(filtered_seurat, file= paste0("../../results/filtered_seurat.rds"))
+if (saverds) saveRDS(filtered_seurat_pr, file= paste0("../../results/filtered_seurat_pr.rds"))
+
+openxlsx::write.xlsx(list("n_Cells" = filter_cells_tab, "n_Genes" = gene_tab), file = paste0("../../results/1.Processing.xlsx"))
+```
+
+## 4. Normalisation
+
+```{r}
+filtered_seurat <- SCTransform(filtered_seurat) # this takes time
+filtered_seurat <- RunPCA(filtered_seurat)
+filtered_seurat <- RunUMAP(filtered_seurat, dims = 1:30)
+
+if (saverds) saveRDS(filtered_seurat, file = paste0("../../results/filtered-SCT-arab_seurat.rds"))
+```
+
+```{r}
+filtered_seurat_pr <- SCTransform(filtered_seurat_pr) # this takes time
+filtered_seurat_pr <- RunPCA(filtered_seurat_pr)
+filtered_seurat_pr <- RunUMAP(filtered_seurat_pr, dims = 1:30)
+
+if (saverds) saveRDS(filtered_seurat_pr, file = paste0("../../results/filtered-SCT-arab_seurat_pr.rds"))
+```
+
+## 5. Multiplet Removal
+
+Use `DoubletFinder` to identify doublets. Note that `DoubletFinder` requires fully pre-processed data (low quality cells filtered, normalised, scaled, PCA calculated) as input.
+
+### 5.1 Multiplet Rates
+
+Percentage of multiplets, i.e. emulsion droplets containing two or more cells, depends on number of input cells. A linear regression model between multiplet rate and loaded cells is made by using the [estimates from 10X Genomics](https://cdn.10xgenomics.com/image/upload/v1722285481/support-documents/CG000315_ChromiumNextGEMSingleCell3__GeneExpression_v3.1_DualIndex__RevF.pdf)
+
+```{r}
+# Data from 10x Genomics
+multiplet_rate <- c(0.4, 0.8, 1.6, 2.4, 3.2, 4.0, 4.8, 5.6, 6.4, 7.2, 8.0)
+cells_loaded <- c(825, 1650, 3300, 4950, 6600, 8250, 9900, 11550, 13200, 14850, 16500)
+
+# Create a data frame
+data <- data.frame(cells_loaded, multiplet_rate)
+
+# Perform linear regression
+fit <- lm(multiplet_rate ~ cells_loaded, data = data)
+
+# Display the summary of the linear regression
+summary(fit)
+
+# Plot the data with the regression line
+ggplot(data, aes(x = cells_loaded, y = multiplet_rate)) +
+  geom_point(color = 'blue') +
+  geom_smooth(method = "lm", se = FALSE, color = "red") +
+  labs(title = "Multiplet Rate vs Cells Loaded",
+       x = "Number of Cells Loaded",
+       y = "Multiplet Rate (%)") +
+  theme_minimal() +
+  annotate("text", x = 10000, y = 7, label = paste("y =", round(coef(fit)[2], 4), "x +", round(coef(fit)[1], 2)), color = "red")
+
+# Output the coefficients
+fit$coefficients
+```
+
+### 5.2 DoubletFinder - with protoplast genes retained
+
+Perform DoubletFinder for each sample separately.
+
+```{r}
+split_arab <- SplitObject(filtered_seurat, split.by = "sample")
+
+bcmvn_list <- list() #store tables of bcmvn
+bcmvn_plot_list <- list() #store plots of bcmvn v.s pk
+pk_list <- list() # store pk numbers for each sample
+doublet_umap_list <- list()
+doublet_stats <- data.frame(row.names = samples_order)
+doublet_stats_list <- list()
+
+for (s in samples_order) {
+  print(paste0("Processing sample: ", s))
+  
+  #Estimate pk
+  suppressMessages(sweep.res.list <- paramSweep(split_arab[[s]], PCs = 1:50, sct = TRUE))
+  suppressMessages(sweep.stats <- summarizeSweep(sweep.res.list, GT = FALSE))
+  suppressMessages(bcmvn <- find.pK(sweep.stats))
+  bcmvn_list[[s]] <- bcmvn
+
+  #Plot BCmvn vs pk
+  bcmvn_plot <- ggplot(bcmvn, aes(x = pK,y = BCmetric, group = 1)) + 
+    geom_line() + 
+    geom_point() + 
+    ggtitle(s) +
+    scale_x_discrete(guide = guide_axis(check.overlap = TRUE))
+  #print(bcmvn_plot)
+  bcmvn_plot_list[[s]] <- bcmvn_plot
+
+  #Get the pk with highest bcmvn
+  pk <- bcmvn[bcmvn$BCmetric == max(bcmvn$BCmetric),"pK"] %>% as.character() %>% as.numeric()
+  print(paste0("pk is ",pk)) # Print and check whether it makes sense.
+  pk_list[[s]] <- pk
+
+  doublet_rate <- round(coef(fit)[2]*nrow(split_arab[[s]]@meta.data) + coef(fit)[1], 2)  ## calculate doublet formation rate 
+  nExp_poi <- doublet_rate * nrow(split_arab[[s]]@meta.data)/100  ## calculate expected number of doublets
+  
+  # Run DoubletFinder 
+  split_arab[[s]] <- doubletFinder(split_arab[[s]], PCs = 1:50, pN = 0.25, pK = pk, nExp = nExp_poi, reuse.pANN = NULL, sct = TRUE)
+  
+  # rename the new DF column
+  df_colname <- paste('DF.classifications', 0.25, pk, nExp_poi, sep = "_") #DoubletFinder adds accurate but dirty column name to the Seurat object, we want to rename it
+  split_arab[[s]]@meta.data["DF"] <- split_arab[[s]]@meta.data[df_colname]
+  split_arab[[s]]@meta.data[df_colname] <- NULL
+  split_arab[[s]]$DF <- factor(split_arab[[s]]$DF, levels = c("Singlet", "Doublet"))
+  
+  # Plot doublets on the UMAP
+  df_umap <- DimPlot(split_arab[[s]],
+        reduction = 'umap',
+        group.by = 'DF',
+        label = FALSE,
+        cols = c("#00b6b9","#ff4f53")) +
+    ggtitle(s)
+  print(df_umap)
+  
+  doublet_umap_list[[s]] <- df_umap
+
+  # Calculate number of singlets and doublets in each sample
+  doublet_stats[s,"All"] <- length(split_arab[[s]]$DF)
+  doublet_stats[s,"Singlet"] <- table(split_arab[[s]]$DF)[1]
+  doublet_stats[s,"Doublet"] <- table(split_arab[[s]]$DF)[2]
+  
+}
+
+if (saverds) {
+  saveRDS(split_arab, file = paste0("../../results/split-DF_arab.rds"))
+}
+```
+
+Write the doublet stats into file.
+
+```{r}
+pk_df <- data.frame(Sample = samples_order , pK = unlist(pk_list))
+
+doublet_stats <- cbind(doublet_stats, pk_df) 
+
+doublet_stats <- select(doublet_stats, -Sample)
+doublet_stats_list[["with_protoplast_genes"]] <- doublet_stats
+
+kable(doublet_stats)
+```
+
+save bcmvn plots and doublet umap into a pdf file, incl.
+
+1.  pK selection.
+2.  Doublet distribution on UMAP.
+
+```{r}
+#print bcmvn plot and umap for each sample, and save into pdf
+pdf(paste0("../../results/doubletFinder_arab.pdf"), width = 7, height = 4)
+for (i in samples_order) {
+  print(bcmvn_plot_list[[i]] + doublet_umap_list[[i]] + plot_annotation(title = pk_list[[i]]))
+}
+dev.off()
+```
+
+Combine the split list into one seurat object and remove doublets.
+
+```{r}
+filtered_DF_arab <- merge(x = split_arab[[1]],
+                       y = split_arab[-1])
+rm(split_arab)
+
+filtered_DF_arab <- subset(filtered_DF_arab, subset = DF == "Singlet")
+
+filtered_DF_arab@meta.data <- filtered_DF_arab@meta.data %>% 
+  dplyr::mutate(sample = factor(sample, levels = samples_order),
+                nitrate = factor(nitrate, levels = c("1mM","10mM")))
+
+if (saverds) {
+  saveRDS(filtered_DF_arab, file = paste0("../../results/filtered_DF_arab_seurat.rds"))
+}
+```
+
+### 5.3 DoubletFinder - with protoplast genes removed
+
+Perform DoubletFinder for each sample separately.
+
+```{r}
+split_arab <- SplitObject(filtered_seurat_pr, split.by = "sample")
+
+bcmvn_list <- list() #store tables of bcmvn
+bcmvn_plot_list <- list() #store plots of bcmvn v.s pk
+pk_list <- list() # store pk numbers for each sample
+doublet_umap_list <- list()
+doublet_stats <- data.frame(row.names = samples_order)
+
+for (s in samples_order) {
+  print(paste0("Processing sample: ", s))
+  
+  #Estimate pk
+  suppressMessages(sweep.res.list <- paramSweep(split_arab[[s]], PCs = 1:50, sct = TRUE))
+  suppressMessages(sweep.stats <- summarizeSweep(sweep.res.list, GT = FALSE))
+  suppressMessages(bcmvn <- find.pK(sweep.stats))
+  bcmvn_list[[s]] <- bcmvn
+
+  #Plot BCmvn vs pk
+  bcmvn_plot <- ggplot(bcmvn, aes(x = pK,y = BCmetric, group = 1)) + 
+    geom_line() + 
+    geom_point() + 
+    ggtitle(s) +
+    scale_x_discrete(guide = guide_axis(check.overlap = TRUE))
+  #print(bcmvn_plot)
+  bcmvn_plot_list[[s]] <- bcmvn_plot
+
+  #Get the pk with highest bcmvn
+  pk <- bcmvn[bcmvn$BCmetric == max(bcmvn$BCmetric),"pK"] %>% as.character() %>% as.numeric()
+  print(paste0("pk is ",pk)) # Print and check whether it makes sense.
+  pk_list[[s]] <- pk
+
+  doublet_rate <- round(coef(fit)[2]*nrow(split_arab[[s]]@meta.data) + coef(fit)[1], 2)  ## calculate doublet formation rate 
+  nExp_poi <- doublet_rate * nrow(split_arab[[s]]@meta.data)/100  ## calculate expected number of doublets
+  
+  # Run DoubletFinder 
+  split_arab[[s]] <- doubletFinder(split_arab[[s]], PCs = 1:50, pN = 0.25, pK = pk, nExp = nExp_poi, reuse.pANN = NULL, sct = TRUE)
+  
+  # rename the new DF column
+  df_colname <- paste('DF.classifications', 0.25, pk, nExp_poi, sep = "_") #DoubletFinder adds accurate but dirty column name to the Seurat object, we want to rename it
+  split_arab[[s]]@meta.data["DF"] <- split_arab[[s]]@meta.data[df_colname]
+  split_arab[[s]]@meta.data[df_colname] <- NULL
+  split_arab[[s]]$DF <- factor(split_arab[[s]]$DF, levels = c("Singlet", "Doublet"))
+  
+  # Plot doublets on the UMAP
+  df_umap <- DimPlot(split_arab[[s]],
+        reduction = 'umap',
+        group.by = 'DF',
+        label = FALSE,
+        cols = c("#00b6b9","#ff4f53")) +
+    ggtitle(s)
+  print(df_umap)
+  
+  doublet_umap_list[[s]] <- df_umap
+
+  # Calculate number of singlets and doublets in each sample
+  doublet_stats[s,"All"] <- length(split_arab[[s]]$DF)
+  doublet_stats[s,"Singlet"] <- table(split_arab[[s]]$DF)[1]
+  doublet_stats[s,"Doublet"] <- table(split_arab[[s]]$DF)[2]
+  
+}
+
+```
+
+Write the doublet stats into file.
+
+```{r}
+pk_df <- data.frame(Sample = samples_order , pK = unlist(pk_list))
+
+doublet_stats <- cbind(doublet_stats, pk_df) 
+
+doublet_stats <- select(doublet_stats, -Sample)
+doublet_stats_list[["without_protoplast_genes"]] <- doublet_stats
+
+kable(doublet_stats)
+
+writexl::write_xlsx(doublet_stats_list, path = paste0("../../results/doublet_arab_stats.xlsx"))
+
+```
+
+save bcmvn plots and doublet umap into a pdf file, incl.
+
+1.  pK selection.
+2.  Doublet distribution on UMAP.
+
+```{r}
+#print bcmvn plot and umap for each sample, and save into pdf
+pdf(paste0("../../results/doubletFinder_arab_pr.pdf"), width = 7, height = 4)
+for (i in samples_order) {
+  print(bcmvn_plot_list[[i]] + doublet_umap_list[[i]] + plot_annotation(title = pk_list[[i]]))
+}
+dev.off()
+```
+
+Combine the split list into one seurat object and remove doublets.
+
+```{r}
+filtered_DF_arab_pr <- merge(x = split_arab[[1]],
+                       y = split_arab[-1])
+rm(split_arab)
+
+filtered_DF_arab_pr <- subset(filtered_DF_arab_pr, subset = DF == "Singlet")
+
+filtered_DF_arab_pr@meta.data <- filtered_DF_arab_pr@meta.data %>% 
+  dplyr::mutate(sample = factor(sample, levels = samples_order),
+                nitrate = factor(nitrate, levels = c("1mM","10mM")))
+
+if (saverds) {
+  saveRDS(filtered_DF_arab_pr, file = paste0("../../results/filtered_DF_arab_seurat_pr.rds"))
+}
+```
+
+## 6. Integration
+
+### 6.1 With Protoplast genes retained
+
+Before integration.
+
+```{r}
+filtered_DF_arab <- SCTransform(filtered_DF_arab, verbose = FALSE) 
+filtered_DF_arab <- RunPCA(filtered_DF_arab)
+
+ElbowPlot(filtered_DF_arab, ndims = 50, reduction = "pca")
+```
+
+```{r unint-arab-50, fig.width=7.2, fig.height=4}
+filtered_DF_arab <- RunUMAP(filtered_DF_arab, dims = 1:50)
+
+p1 <- DimPlot(filtered_DF_arab,
+              reduction = "umap",
+              group.by= "sample")+ NoLegend()
+  ggtitle('All samples')
+
+p2 <- DimPlot(filtered_DF_arab,
+              reduction = "umap",
+              group.by= "nitrate") +
+  ggtitle('Nitrate')
+
+umaps_50 <- p1 + p2 + plot_annotation(title = "Un-integrated Arabidopsis samples")
+umaps_50
+```
+
+```{r unint-arab-30, fig.width=7.2, fig.height=4}
+filtered_DF_arab <- RunUMAP(filtered_DF_arab, dims = 1:30)
+
+p1 <- DimPlot(filtered_DF_arab,
+              reduction = "umap",
+              group.by= "sample")+ NoLegend()
+  ggtitle('All samples')
+
+p2 <- DimPlot(filtered_DF_arab,
+              reduction = "umap",
+              group.by= "nitrate") +
+  ggtitle('Nitrate')
+
+umaps <- p1 + p2 + plot_annotation(title = "Un-integrated Arabidopsis samples")
+umaps
+```
+
+```{r}
+filtered_DF_arab <- FindNeighbors(filtered_DF_arab, dims = 1:30, reduction = "pca")
+filtered_DF_arab <- FindClusters(filtered_DF_arab, resolution = 1.2)
+```
+
+After integration.
+
+```{r}
+int_arab <- IntegrateLayers(
+  object = filtered_DF_arab,
+  method = CCAIntegration,
+  normalization.method = "SCT",
+  verbose = T
+) 
+
+int_arab <- FindNeighbors(int_arab, dims = 1:30, reduction = "integrated.dr")
+int_arab <- FindClusters(int_arab, resolution = 1)
+int_arab <- RunUMAP(int_arab, dims = 1:30, reduction = "integrated.dr")
+
+saveRDS(int_arab, file = paste0("../../results/int_arab_seurat_1.0.rds")) 
+
+```
+
+```{r}
+ElbowPlot(int_arab, ndims = 50, reduction = "pca")
+
+DimPlot(int_arab, reduction = "umap", group.by = "sample")
+```
+
+```{r, fig.width=7.2, fig.height=4}
+p1 <- DimPlot(int_arab,
+              reduction = "umap",
+              group.by= "sample") + 
+  NoLegend() +
+  ggtitle('All samples')
+
+p2 <- DimPlot(int_arab,
+              reduction = "umap",
+              group.by= "nitrate") +
+  ggtitle('Nitrate')
+
+umaps <- p1 + p2 + plot_annotation(title = "Integrated Arabidopsis samples")
+umaps
+```
+
+### 6.2 Without protoplast genes
+
+Before integration.
+
+```{r}
+filtered_DF_arab <- SCTransform(filtered_DF_arab_pr, verbose = FALSE) 
+filtered_DF_arab <- RunPCA(filtered_DF_arab)
+
+ElbowPlot(filtered_DF_arab, ndims = 50, reduction = "pca")
+```
+
+```{r unint-arab-50-pr, fig.width=7.2, fig.height=4}
+filtered_DF_arab <- RunUMAP(filtered_DF_arab, dims = 1:50)
+
+p1 <- DimPlot(filtered_DF_arab,
+              reduction = "umap",
+              group.by= "sample")+ NoLegend()
+  ggtitle('All samples')
+
+p2 <- DimPlot(filtered_DF_arab,
+              reduction = "umap",
+              group.by= "nitrate") +
+  ggtitle('Nitrate')
+
+umaps_50 <- p1 + p2 + plot_annotation(title = "Un-integrated Arabidopsis samples")
+umaps_50
+```
+
+```{r unint-arab-30-pr, fig.width=7.2, fig.height=4}
+
+filtered_DF_arab <- RunUMAP(filtered_DF_arab, dims = 1:30)
+
+p1 <- DimPlot(filtered_DF_arab,
+              reduction = "umap",
+              group.by= "sample")+ NoLegend()
+  ggtitle('All samples')
+
+p2 <- DimPlot(filtered_DF_arab,
+              reduction = "umap",
+              group.by= "nitrate") +
+  ggtitle('Nitrate')
+
+umaps <- p1 + p2 + plot_annotation(title = "Un-integrated Arabidopsis samples")
+umaps
+```
+
+```{r}
+filtered_DF_arab <- FindNeighbors(filtered_DF_arab, dims = 1:30, reduction = "pca")
+filtered_DF_arab <- FindClusters(filtered_DF_arab, resolution = 1.2)
+
+```
+
+After integration.
+
+```{r}
+int_arab <- IntegrateLayers(
+  object = filtered_DF_arab,
+  method = CCAIntegration,
+  normalization.method = "SCT",
+  verbose = T
+) 
+
+int_arab <- FindNeighbors(int_arab, dims = 1:30, reduction = "integrated.dr")
+int_arab <- FindClusters(int_arab, resolution = 1)
+int_arab <- RunUMAP(int_arab, dims = 1:30, reduction = "integrated.dr")
+
+saveRDS(int_arab, file = paste0("../../results/int_arab_seurat_1.0_pr.rds")) 
+
+```
+
+```{r}
+ElbowPlot(int_arab, ndims = 50, reduction = "pca")
+
+DimPlot(int_arab, reduction = "umap", group.by = "sample")
+```
+
+```{r, fig.width=7.2, fig.height=4}
+p1 <- DimPlot(int_arab,
+              reduction = "umap",
+              group.by= "sample") + 
+  NoLegend() +
+  ggtitle('All samples')
+
+p2 <- DimPlot(int_arab,
+              reduction = "umap",
+              group.by= "nitrate") +
+  ggtitle('Nitrate')
+
+umaps <- p1 + p2 + plot_annotation(title = "Integrated Arabidopsis samples")
+umaps
+```

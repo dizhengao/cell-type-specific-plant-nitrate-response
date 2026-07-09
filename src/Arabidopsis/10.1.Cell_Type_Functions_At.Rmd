@@ -1,0 +1,1474 @@
+---
+title: "10. Analysis of cell type functions"
+author: "ZD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE, dpi = 150)
+setwd("/Users/zd250/Library/CloudStorage/GoogleDrive-zd250@cam.ac.uk/My Drive/RNAseq-Analysis/All_2024/Github_Repo/src/Arabidopsis")
+```
+
+## 0. Load libraries
+
+```{r}
+suppressMessages({
+  library(Seurat)
+  library(patchwork)
+  library(plotly)
+  library(knitr)
+  library(org.At.tair.db)
+  library(UpSetR)
+  library(pheatmap)
+  library(gprofiler2)
+  library(ggvenn)
+  library(cowplot)
+  library(DESeq2)
+  library(grid)
+  library(clusterProfiler)
+  library(ggsignif)
+  library(rstatix)
+  library(ggpubr)
+  library(eulerr)
+  library(tidyverse)
+  })
+
+source('../Functions.R')
+source("../Utilities.R")
+saverds <- TRUE
+
+anno_version <- "celltype_v1.1"
+celltype_levels <- celltype_levels_v1.1 # some old scripts may still use celltype_levels
+
+int_arab <- readRDS(paste0(results_dir, "arab_subpop_6.2.rds"))
+```
+
+
+```{r}
+de_celltype_list <- de_geno_list[["Col0"]]  
+
+lfc_all <- map_dfr(celltype_levels_v1.1, function(celltype) {
+    df <- de_celltype_list[[celltype]]
+
+    df %>%
+        dplyr::select(gene, FM_lfc, FM_padj) %>%
+        dplyr::mutate(celltype = celltype) %>%
+        dplyr::mutate(sig_label = case_when(FM_padj < 0.001 ~ "***", FM_padj < 0.01 ~
+            "**", FM_padj < 0.05 ~ "*", TRUE ~ ""))
+})
+
+int_arab <- AddModuleScore(int_arab, features = list(lrd), name = "Later_Root_Dev", assay = "RNA")
+
+wt <- subset(int_arab, subset = genotype == "Col0")
+wt <- AddModuleScore(wt, features = list(n_transporter$GeneID), name = "N_Transporter", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(aa$GeneID), name = "AA_Metabolism", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(n_assimilation$GeneID), name = "N_Assimilation", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(nxt_root), name = "nxt_root")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir), name = "NLP7_dir_targets_Alvarez20", assay = "RNA")
+
+wt <- AddModuleScore(wt, features = list(tga1_targets), name = "TGA1_targets_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga4_targets), name = "TGA4_targets_Brooks19", assay = "RNA")
+
+wt <- AddModuleScore(wt, features = list(at_n_res_sig_up), name = "N_Res_Up", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(at_n_res_sig_down), name = "N_Res_Down", assay = "RNA")
+```
+
+## 1. Figure S: Abundance distribution across cell types and conditions
+
+from 2.2.Annotation, but change colors of HN/LN to be consistent with other plots.
+```{r, fig.height=3.5, fig.width=4}
+
+celltype_dist <- subset(int_arab@meta.data, subset = genotype == "Col0") %>%
+  group_by(celltype_v1.1, nitrate) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(nitrate) %>%
+  mutate(
+    prop = n / sum(n) * 100,
+    celltype_v1.1 = factor(celltype_v1.1, levels = celltype_levels_v1.1),
+    nitrate = factor(nitrate, levels = c("1mM", "10mM"))
+  )
+
+celltype_dist %>%
+  ggplot(aes(x = celltype_v1.1, y = prop, fill = nitrate)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.9)
+  ) +
+  scale_fill_manual(values = nitrate_colors) +
+  ylab("Percentage") +
+  xlab("") +
+  coord_flip() +
+  theme(legend.position = "top") +
+  ggtitle("Cell type distribution (WT)")
+# ggsave("figS9.svg", width = 4, height = 3.5)
+```
+
+```{r, fig.height=3.5, fig.width=4}
+celltype_dist <- subset(int_arab@meta.data, subset = genotype == "anac032") %>%
+  group_by(celltype_v1.1, nitrate) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(nitrate) %>%
+  mutate(
+    prop = n / sum(n) * 100,
+    celltype_v1.1 = factor(celltype_v1.1, levels = celltype_levels_v1.1),
+    nitrate = factor(nitrate, levels = c("1mM", "10mM"))
+  )
+
+celltype_dist %>%
+  ggplot(aes(x = celltype_v1.1, y = prop, fill = nitrate)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.9)
+  ) +
+  scale_fill_manual(values = nitrate_colors) +
+  ylab("Percentage") +
+  xlab("") +
+  coord_flip() +
+  theme(legend.position = "top") +
+  ggtitle("Cell type distribution (anac032)")
+# ggsave("figs25-anac032.svg", width = 4, height = 3.5)
+```
+
+```{r, fig.height=3.5, fig.width=4}
+celltype_dist <- subset(int_arab@meta.data, subset = genotype == "nlp7") %>%
+  group_by(celltype_v1.1, nitrate) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(nitrate) %>%
+  mutate(
+    prop = n / sum(n) * 100,
+    celltype_v1.1 = factor(celltype_v1.1, levels = celltype_levels_v1.1),
+    nitrate = factor(nitrate, levels = c("1mM", "10mM"))
+  )
+
+celltype_dist %>%
+  ggplot(aes(x = celltype_v1.1, y = prop, fill = nitrate)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.9)
+  ) +
+  scale_fill_manual(values = nitrate_colors) +
+  ylab("Percentage") +
+  xlab("") +
+  coord_flip() +
+  theme(legend.position = "top") +
+  ggtitle("Cell type distribution (nlp7)")
+# ggsave("figs25-nlp7.svg", width = 4, height = 3.5)
+```
+
+```{r, fig.height=4, fig.width=7.2}
+sample_dist <- int_arab@meta.data %>%
+    group_by(seurat_clusters, nitrate) %>%
+    summarise(n = n()) %>%
+    ungroup() %>%
+    mutate(prop = n/sum(n)) %>%
+    arrange(seurat_clusters, desc(prop))
+
+p1 <- ggplot(sample_dist, aes(x = seurat_clusters, y = prop, fill = nitrate)) + 
+  geom_bar(stat = "identity",
+    position = "fill") + 
+  labs(x = "Cluster", y = "Proportion of Nitrate Treatment",
+    fill = "nitrate") + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "red") + 
+  scale_fill_manual(values = nitrate_colors) +
+  ggtitle("Nitrate distribution in clusters")
+
+anno_version <- "celltype_v1.1"
+sample_dist <- int_arab@meta.data %>%
+    group_by(.data[[anno_version]], nitrate) %>%
+    summarise(n = n()) %>%
+    ungroup() %>%
+    mutate(prop = n/sum(n)) %>%
+    arrange(.data[[anno_version]], desc(prop))
+
+p2 <- ggplot(sample_dist, aes(x = .data[[anno_version]], y = prop, fill = nitrate)) +
+    geom_bar(stat = "identity", position = "fill") + 
+  labs(x = "Cell Type", y = "Proportion of Nitrate Treatment",
+    fill = "nitrate") + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "red") + 
+  scale_fill_manual(values = nitrate_colors) +
+  ggtitle("Nitrate distribution in cell types")
+
+p1 + p2 + plot_layout(guides = "collect")
+# ggsave("figs25.svg", width = 7.2, height = 4)
+```
+
+
+## 2. Figure 1: DE genes
+
+upset plot: overlap of DE genes across cell types
+
+```{r}
+de_celltype_all <- de_arab %>% 
+  filter(celltype %in% celltype_levels_v1.1) 
+head(de_celltype_all)
+```
+
+Up and down genes across cell groups (FM_threshold)
+
+```{r, fig.width=4, fig.height=3.5}
+df <- de_celltype_all %>% 
+  dplyr::mutate(celltype = factor(celltype, levels = celltype_levels_v1.1)) %>%
+  group_by(celltype, DE = FM_threshold) %>% 
+  summarise(n = n(), .groups = "drop") 
+
+df %>% 
+  dplyr::filter(DE != "Not Sig") %>%
+  dplyr::mutate(DE = factor(DE, levels = c("Up", "Down"))) %>%
+  ggplot(aes(x = celltype, y = n, fill = DE)) + geom_bar(stat = "identity", position = "dodge") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "", y = "Number of DE Genes", fill = "DE Status\n(HN/LN)") + 
+  ggtitle("DE genes in each cell group (WT)") +
+  theme(plot.title = element_text(hjust = 0.5))
+# ggsave("fig1d.svg", width = 4, height = 3.5)
+```
+
+overlaps of up genes across cell groups (FM_threshold)
+
+```{r, fig.height=9, fig.width=4.5}
+de_celltype_list <- de_geno_list[["Col0"]]
+theme_set(theme_gray())
+up_genes_list <- list()
+for (i in celltype_levels_v1.1) {
+    up_genes_list[[i]] <- de_celltype_list[[i]] %>%
+        dplyr::filter(FM_threshold == "Up") %>%
+        dplyr::pull(gene)
+}
+p1 <- upset(fromList(up_genes_list), nsets = length(celltype_levels_v1.1),
+            nintersects = 15,
+            text.scale = 1.5,
+            point.size = 1.5,
+            line.size = 0.5)%>% 
+  ggplotify::as.ggplot() 
+
+down_genes_list <- list()
+for (i in celltype_levels_v1.1) {
+    down_genes_list[[i]] <- de_celltype_list[[i]] %>%
+        dplyr::filter(FM_threshold == "Down") %>%
+        dplyr::pull(gene)
+}
+p2 <- upset(fromList(down_genes_list), nsets = length(celltype_levels_v1.1),
+            nintersects = 15,
+            text.scale = 1.5,
+            point.size = 2,
+            line.size = 0.5)%>% 
+  ggplotify::as.ggplot() 
+
+p1+p2 + plot_layout(ncol = 1) 
+# ggsave("fig1e_2.svg", width = 4.5, height = 9)
+theme_set(theme_classic())
+```
+
+```{r, fig.height=5, fig.width=4}
+summarize_uniqueness <- function(genes_list) {
+  all_genes <- unlist(genes_list)
+  gene_counts <- table(all_genes)
+  
+  lapply(names(genes_list), function(ct) {
+    genes <- genes_list[[ct]]
+    data.frame(
+      celltype = ct,
+      unique = sum(gene_counts[genes] == 1),
+      shared = sum(gene_counts[genes] > 1)
+    )
+  }) %>% bind_rows()
+}
+
+up_summary <- summarize_uniqueness(up_genes_list) %>% mutate(DE = "Up")
+down_summary <- summarize_uniqueness(down_genes_list) %>% mutate(DE = "Down")
+
+bind_rows(up_summary, down_summary) %>%
+  pivot_longer(cols = c(unique, shared), names_to = "type", values_to = "n") %>%
+  mutate(celltype = factor(celltype, levels = celltype_levels_v1.1),
+         type = factor(type, levels = c("shared", "unique")),
+         DE = factor(DE, levels = c("Up","Down"))) %>%
+  ggplot(aes(x = celltype, y = n, fill = type)) +
+  geom_bar(stat = "identity", position = "stack") +
+  facet_wrap(~ DE, ncol = 1) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "", y = "Number of DE Genes", fill = "")
+# ggsave("fig1e.svg", width = 4, height = 5)
+```
+```{r, fig.height=3.5, fig.width=7.2}
+bind_rows(up_summary, down_summary) %>%
+  pivot_longer(cols = c(unique, shared), names_to = "type", values_to = "n") %>%
+  mutate(celltype = factor(celltype, levels = celltype_levels_v1.1),
+         type = factor(type, levels = c("shared", "unique")),
+         DE = factor(DE, levels = c("Up","Down"))) %>%
+  ggplot(aes(x = celltype, y = n, fill = type)) +
+  geom_bar(stat = "identity", position = "stack") +
+  facet_wrap(~ DE, ncol = 2) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "", y = "Number of DE Genes", fill = "")
+# ggsave("fig1e.svg", width = 7.2, height = 3.5)
+```
+
+
+Proportion of known N-responsive genes in DE genes (up and down combined)
+
+```{r, fig.height=3.5, fig.width=3.5}
+df <- de_celltype_all %>% 
+  dplyr::mutate(Known = case_when(
+    gene %in% nxt_root ~ "Y",
+    TRUE ~ "N"
+  ),
+  celltype = factor(celltype, levels = celltype_levels_v1.1)) %>%
+  dplyr::filter(FM_threshold != "Not Sig") %>%
+  group_by(celltype, Known) %>% 
+  summarise(n = n(), .groups = "drop") 
+
+df %>% 
+  ggplot(aes(x = celltype, y = n, fill = Known)) + 
+  geom_bar(stat = "identity", position = "stack") +
+   theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "", y = "Number of DE Genes", fill = "Known to \nbe N-res") + 
+  ggtitle("DE genes in each cell group (WT)") +
+  theme(plot.title = element_text(hjust = 0.5))
+
+# ggsave("haha.svg", width = 3.5, height = 3.5, bg = "transparent")
+```
+
+Proportion of known N-responsive genes in DE genes (up and down
+separated)
+
+```{r, fig.height=5, fig.width=4}
+df <- de_celltype_all %>% 
+  dplyr::mutate(Known = case_when(
+    gene %in% nxt_root ~ "Y",
+    TRUE ~ "N"
+  ),
+  celltype = factor(celltype, levels = celltype_levels_v1.1)) %>%
+  group_by(celltype, DE = FM_threshold, Known) %>% 
+  summarise(n = n(), .groups = "drop")
+
+df %>% 
+  dplyr::filter(DE != "Not Sig") %>%
+  dplyr::mutate(DE = factor(DE, levels = c("Up", "Down"))) %>%
+  ggplot(aes(x = celltype, y = n, fill = Known)) + 
+  geom_bar(stat = "identity", position = "stack") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        plot.title = element_text(hjust = 0.5),
+        panel.margin = grid::unit(-1.25, "lines"),
+        plot.background = element_blank(),      
+        panel.background = element_blank()) +   
+  labs(x = "", y = "Number of DE Genes", fill = "Known to \nbe N-res") + 
+  ggtitle("") +
+  facet_wrap(~ DE, ncol = 1) 
+
+# ggsave("fig1d_2.svg", width = 4, height = 5, bg = "transparent")
+```
+
+### Fig.S: Top 5 GO of DE genes in each cell type (large figure!)
+
+```{r}
+go_list <- list()
+```
+
+
+Up-regulated DEGs
+
+```{r, fig.height=7,fig.width=6}
+options(enrichment_force_universe=FALSE)
+ego_de <- compareCluster(
+  geneCluster    = up_genes_list,
+  fun            = enrichGO,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = allgenes_wt
+)
+go_list[["Arab_Up_GO_CP"]] <- ego_de@compareClusterResult
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("GO terms enriched in Up-regulated DEGs (HN/LN)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+        axis.text.y = element_text(size = 8)) 
+
+```
+
+Up-regulated, cell-type-specific DEGs
+
+```{r, fig.height=7,fig.width=6}
+# Find all genes and how many cell types each appears in
+all_genes <- unlist(up_genes_list)
+gene_counts <- table(all_genes)
+
+# Keep only genes appearing in exactly one cell type
+specific_genes <- names(gene_counts[gene_counts == 1])
+
+# Filter each cell type to its unique genes
+up_genes_list_unique <- lapply(up_genes_list, function(genes) {
+  genes[genes %in% specific_genes]
+})
+
+options(enrichment_force_universe=FALSE)
+ego_de <- compareCluster(
+  geneCluster    = up_genes_list_unique,
+  fun            = enrichGO,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = allgenes_wt
+)
+# go_list[["Arab_Up_GO_CP"]] <- ego_de@compareClusterResult
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("GO terms enriched in Up-regulated DEGs (HN/LN)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+        axis.text.y = element_text(size = 8)) 
+
+# ggsave("figs_go_unique_updegs.svg", width = 6, height = 7, bg = "transparent")
+
+```
+
+Down-regulated DEGs
+
+```{r, fig.height=7,fig.width=6}
+options(enrichment_force_universe=FALSE)
+ego_de <- compareCluster(
+  geneCluster    = down_genes_list,
+  fun            = enrichGO,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = allgenes_wt
+)
+go_list[["Arab_Down_GO_CP"]] <- ego_de@compareClusterResult
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("GO terms enriched in Down-regulated DEGs (HN/LN)")  +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+        axis.text.y = element_text(size = 8)) 
+```
+
+
+Down-regulated, cell-type-specific DEGs
+
+```{r, fig.height=7,fig.width=6}
+# Find all genes and how many cell types each appears in
+all_genes <- unlist(down_genes_list)
+gene_counts <- table(all_genes)
+
+# Keep only genes appearing in exactly one cell type
+specific_genes <- names(gene_counts[gene_counts == 1])
+
+# Filter each cell type to its unique genes
+down_genes_list_unique <- lapply(down_genes_list, function(genes) {
+  genes[genes %in% specific_genes]
+})
+
+options(enrichment_force_universe=FALSE)
+ego_de <- compareCluster(
+  geneCluster    = down_genes_list_unique,
+  fun            = enrichGO,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = allgenes_wt
+)
+# go_list[["Arab_Up_GO_CP"]] <- ego_de@compareClusterResult
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("GO terms enriched in Down-regulated DEGs (HN/LN)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+        axis.text.y = element_text(size = 8)) 
+# ggsave("figs_go_unique_downdegs.svg", width = 6, height = 7, bg = "transparent")
+
+```
+
+```{r}
+# writexl::write_xlsx(go_list, path = paste0(results_dir, "GO_Enrichment_Results.xlsx"))
+```
+
+### Fig.S. Expression of individual N-related genes and TF targets
+
+```{r,fig.width=6, fig.height=6}
+clustered_transporter  <- get_clustered_order(wt, n_transporter$GeneID)
+clustered_assimilation <- get_clustered_order(wt, n_assimilation$GeneID)
+
+# Build name mapping for labels
+transporter_labels  <- setNames(n_transporter$GeneName,  n_transporter$GeneID)
+assimilation_labels <- setNames(n_assimilation$GeneName, n_assimilation$GeneID)
+
+p1 <- DotPlot(wt, features = clustered_transporter, cols = "RdBu") +
+  scale_x_discrete(labels = transporter_labels) +
+  scale_size_continuous(limits = c(0, 90)) +
+  scale_color_gradient2(
+    low = "#2c7bb6", mid = "white", high = "#d7191c", midpoint = 0,
+    limits = c(-2.5, 2.5)) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()) +
+  coord_flip() +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+         size = guide_legend(title = "Per. Exp.")) +
+  ggtitle("Nitrogen Transporters")
+
+p2 <- DotPlot(wt, features = clustered_assimilation, cols = "RdBu") +
+  scale_x_discrete(labels = assimilation_labels) +
+  scale_size_continuous(limits = c(0, 90)) +
+  scale_color_gradient2(
+    low = "#2c7bb6", mid = "white", high = "#d7191c", midpoint = 0,
+    limits = c(-2.5, 2.5)) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()) +
+  coord_flip() +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+         size = guide_legend(title = "Per. Exp.")) +
+  ggtitle("Nitrogen Assimilation")
+
+p1 + p2 + plot_layout(guides = "collect") &
+  theme(legend.position='top')
+# ggsave("fig1ef.svg", width = 6, height = 6)
+```
+
+And how they respond to Nitrate
+
+```{r,fig.width=6, fig.height=6}
+p1 <- lfc_all %>%
+    dplyr::filter(gene %in% n_transporter$GeneID) %>%
+    dplyr::mutate(
+      gene = factor(gene, levels = clustered_transporter, labels = transporter_labels[clustered_transporter]),
+      celltype = factor(celltype, levels = celltype_levels_v1.1)) %>%
+  ggplot(aes(x = celltype, y = gene, fill = FM_lfc)) + 
+  geom_tile(color = "white") +
+  geom_text(aes(label = sig_label), size = 3, color = "black") + 
+  scale_fill_gradient2(low = "#2c7bb6",
+    mid = "white", high = "#d7191c", midpoint = 0, limits = c(-4, 4), name = "log2 FC",oob = scales::squish) +
+  theme_minimal(base_size = 11) + 
+  theme(axis.text.x = element_text(angle = 45,
+    hjust = 1), axis.title.x = element_blank(), axis.title.y = element_blank(), panel.grid = element_blank()) +
+    labs(title = "Nitrogen Transporters", fill = "log2 FC")
+
+p2 <- lfc_all %>%
+    dplyr::filter(gene %in% n_assimilation$GeneID) %>%
+    dplyr::mutate(
+      gene = factor(gene, levels = clustered_assimilation,labels = assimilation_labels[clustered_assimilation]),
+      celltype = factor(celltype, levels = celltype_levels_v1.1)) %>%
+  ggplot(aes(x = celltype, y = gene, fill = FM_lfc)) + 
+  geom_tile(color = "white") +
+  geom_text(aes(label = sig_label), size = 3, color = "black") + 
+  scale_fill_gradient2(low = "#2c7bb6",
+    mid = "white", high = "#d7191c", midpoint = 0, limits = c(-4, 4), name = "log2 FC",oob = scales::squish) +
+  theme_minimal(base_size = 11) + 
+  theme(axis.text.x = element_text(angle = 45,
+    hjust = 1), axis.title.x = element_blank(), axis.title.y = element_blank(), panel.grid = element_blank()) +
+  labs(title = "Nitrogen Assimilation", fill = "log2 FC")
+
+p1+p2 + 
+  plot_layout(guides = "collect") + 
+  plot_annotation(title = "Log2 Fold Change of N-related genes in DE analysis (WT)",
+                  caption = "Color scale capped at [-4, 4]; extreme values shown at boundary color.") 
+
+# ggsave("figS2b.svg", width = 6, height = 6)
+```
+
+Bulk RNAseq
+```{r}
+bulk_txi <- readRDS("../../results/Arab_txi_lengthScaledTPM.rds")
+colnames(bulk_txi$counts) <- c("Col0-1mM-1-bulk", "Col0-1mM-2-bulk", "Col0-10mM-1-bulk", "Col0-10mM-2-bulk")
+colnames(bulk_txi$abundance) <- c("Col0-1mM-1-bulk", "Col0-1mM-2-bulk", "Col0-10mM-1-bulk", "Col0-10mM-2-bulk")
+
+metadata_bulk <- data.frame(row.names = colnames(bulk_txi$counts)) %>% 
+  rownames_to_column("sample") %>%
+  separate(col = sample, into = c("genotype", "nitrate", "rep", "type"), sep = "-", remove = FALSE) %>% 
+  mutate(nitrate = factor(nitrate, levels = c("1mM","10mM")))
+
+dds_bulk <- DESeqDataSetFromTximport(bulk_txi, metadata_bulk, ~ nitrate)
+
+dds_bulk <- DESeq(dds_bulk)
+```
+
+```{r,fig.width=6.5, fig.height=5}
+# Build ordered GeneID -> GeneName lookup, preserving list order
+gene_order <- tibble(GeneID = c(clustered_transporter, clustered_assimilation)) %>%
+  left_join(n_related_genes %>% select(GeneID, GeneName), by = "GeneID") %>%
+  mutate(GeneName = coalesce(GeneName, GeneID))  # fall back to GeneID if no name
+
+bulk_res <- results(dds_bulk, name = "nitrate_10mM_vs_1mM") %>%
+  as.data.frame() %>%
+  rownames_to_column("GeneID") %>%
+  filter(GeneID %in% c(clustered_transporter, clustered_assimilation)) %>%
+  filter(!is.na(log2FoldChange)) %>%
+  left_join(gene_order, by = "GeneID") %>%
+  mutate(
+    gene_group = case_when(
+      GeneID %in% clustered_transporter  ~ "Transporter",
+      GeneID %in% clustered_assimilation ~ "Assimilation"
+    ),
+    # Set factor levels from gene_order to preserve original list order
+    GeneName = factor(GeneName, levels = gene_order$GeneName),
+    sig = case_when(
+      padj < 0.001 ~ "***",
+      padj < 0.01  ~ "**",
+      padj < 0.05  ~ "*",
+      TRUE         ~ "ns"
+    ),
+    sig       = factor(sig, levels = c("***", "**", "*", "ns")),
+    direction = factor(ifelse(log2FoldChange > 0, "Up", "Down"), levels = c("Up", "Down"))
+  )
+
+make_bulk_plot <- function(data, group) {
+  data %>%
+    filter(gene_group == group) %>%
+    ggplot(aes(x = log2FoldChange, y = GeneName, fill = direction)) +
+    geom_col() +
+    geom_text(aes(
+      label = sig,
+      hjust = ifelse(log2FoldChange >= 0, -0.3, 1.2)
+    ), size = 3.5) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+    labs(y = NULL, x = "Log2 Fold Change (10mM vs 1mM)", fill = "Direction",
+         title = group) +
+    theme(axis.text.y = element_text(size = 9))
+}
+
+make_bulk_plot(bulk_res, "Transporter") +
+  make_bulk_plot(bulk_res, "Assimilation") +
+  plot_layout(ncol = 2, guides = "collect")
+# ggsave("figs_trans-assi_bulk.svg", width = 6, height = 6)
+```
+
+proteomics:
+```{r}
+proteomics <- read_csv(paste0(results_dir, "proteomics_long_format.csv"))
+```
+
+```{r, fig.width=7.2, fig.height=6}
+proteomics_filtered <- proteomics %>%
+  filter(Genotype == "Col0",
+         GeneID %in% c(clustered_transporter, clustered_assimilation)) %>%
+  left_join(gene_order %>% select(GeneID, GeneName), by = "GeneID") %>%
+  mutate(
+    Nitrate    = factor(Nitrate, levels = c("1mM", "10mM")),
+    gene_group = case_when(
+      GeneID %in% clustered_transporter  ~ "Transporter",
+      GeneID %in% clustered_assimilation ~ "Assimilation"
+    ),
+    GeneName = factor(GeneName, levels = gene_order$GeneName)
+  ) %>%
+  # Replace NA MS2 with 0 (undetectable in that condition = absent)
+  mutate(MS2 = replace_na(MS2, 0),
+         GeneName = droplevels(GeneName))
+
+compute_stat <- function(data, group) {
+  data %>%
+    filter(gene_group == group) %>%
+    mutate(GeneName = droplevels(GeneName)) %>%
+    dplyr::group_by(GeneName) %>%
+    rstatix::wilcox_test(MS2 ~ Nitrate) %>%
+    rstatix::add_significance() %>%
+    rstatix::add_xy_position(x = "GeneName", dodge = 0.75) %>%
+    mutate(gene_group = group)
+}
+
+stat_df <- bind_rows(
+  compute_stat(proteomics_filtered, "Transporter"),
+  compute_stat(proteomics_filtered, "Assimilation")
+)
+
+make_proteomics_plot <- function(data, stat, group) {
+  dat  <- data %>% filter(gene_group == group) %>% mutate(GeneName = droplevels(GeneName))
+  stat <- stat %>% filter(gene_group == group)
+
+  ggplot(dat, aes(x = GeneName, y = MS2, fill = Nitrate)) +
+    geom_boxplot() +
+    geom_jitter(position = position_dodge(width = 0.75)) +
+    stat_pvalue_manual(stat, label = "p.signif", tip.length = 0.01, inherit.aes = FALSE) +
+    scale_fill_manual(values = nitrate_colors) +
+    labs(title = group, x = NULL) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+
+make_proteomics_plot(proteomics_filtered, stat_df, "Transporter") +
+  make_proteomics_plot(proteomics_filtered, stat_df, "Assimilation") +
+  plot_layout(guides = "collect", ncol = 1) +
+  plot_annotation(caption = "wilcox_test between nitrate for each gene without p adjustment")
+# ggsave("figs_trans-assi_proteomics.svg", width = 7.2, height = 6)
+```
+
+
+### Fig.S. Comparison of N-responsive genes and bulk RNAseq DEGs from this study
+
+```{r, fig.height=3.5, fig.width=3.5}
+ggvenn(list(
+  "N_Res_Genes" = nxt_root,
+  "Bulk_Up" = at_n_res_sig_up,
+  "Bulk_Down" = at_n_res_sig_down
+), fill_color = venn_cols, show_percentage = FALSE)
+# ggsave("figs14.svg", width = 3.5, height = 3.5)
+
+```
+
+```{r, fig.height=3.5, fig.width=3.5}
+plot(euler(list(
+  "N_Res_Genes" = nxt_root,
+  "Bulk_Up" = at_n_res_sig_up,
+  "Bulk_Down" = at_n_res_sig_down
+)),fill = venn_cols[1:3], quantities = TRUE)
+# ggsave("figs14.svg", width = 3.5, height = 3.5)
+```
+
+## 4. Figure 2: Nitrate-responses by cell type
+
+### Fig. 2A FeaturePlot of N-responsive gene expression
+
+```{r, fig.width=7.2, fig.height=3.5}
+Idents(wt) <- "celltype_v1.1"
+(DimPlot(wt, label = T, label.box = T, repel = T,alpha = 0.5) + NoLegend())+
+  (FeaturePlot(wt, "nxt_root1", alpha = 0.5) )
+# ggsave("fig2b.png", width = 7.2, height = 3.5, dpi = 300)
+```
+
+
+```{r}
+features <- c("nxt_root1", "N_Res_Up1","N_Res_Down1","AT4G24020","NLP7_dir_targets_up_Alvarez201","NLP7_dir_targets_down_Alvarez201","AT5G65210","TGA1_targets_up_Brooks191","TGA1_targets_down_Brooks191","AT5G10030","TGA4_targets_up_Brooks191","TGA4_targets_down_Brooks191", "Variable_Genes1","Random_Genes_11")
+features_labels <- c("N_Res_Genes","At N_DEGs_Up","At N_DEGs_Down", "NLP7","NLP7 Targets_Up","NLP7 Targets_Down","TGA1","TGA1 Targets_Up","TGA1 Targets_Down","TGA4","TGA4 Targets_Up","TGA4 Targets_Down","Variable_Genes","Random_Genes")
+
+ DotPlot(wt, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp."))
+```
+
+```{r, fig.width=4, fig.height=5.5}
+features <- c("nxt_root1", "N_Res_Up1","N_Res_Down1")
+features_labels <- c("N_Res_Genes","At N_DEGs_Up","At N_DEGs_Down")
+
+ DotPlot(wt, features = features, split.by = "nitrate", cols = "RdBu") + 
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+        axis.text.y = element_text(size = 10),
+        legend.position = "top") +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp."))
+# ggsave("figs17_part2.svg",width = 4, height = 5.5)
+```
+
+### Fig. 2B-G Sub-pops of cortex, pericycle and endo in WT
+
+```{r, fig.width = 7.2, fig.height = 6.5}
+plot_list_wt <- readRDS(paste0(results_dir, "6.1.Sub_pop_Responsive_plot_list.rds"))
+
+(plot_list_wt[["Cortex"]][["umap"]][[2]] + labs(title = "Cortex")) +
+  (plot_list_wt[["Endodermis"]][["umap"]][[2]] + labs(title = "Endodermis") ) +
+  (plot_list_wt[["Pericycle"]][["umap"]][[2]] + labs(title = "Pericycle") ) +
+  (plot_list_wt[["Cortex"]][["correlation"]][[3]] + theme(title = element_blank()) ) +
+  (plot_list_wt[["Endodermis"]][["correlation"]][[3]] + theme(title = element_blank()) ) +
+  (plot_list_wt[["Pericycle"]][["correlation"]][[3]] + theme(title = element_blank()) ) +
+  (plot_list_wt[["Cortex"]][["correlation"]][[4]] + theme(title = element_blank(), axis.title.x = element_blank(), axis.title.y = element_blank())) +
+  plot_layout(ncol = 3) &
+  theme(
+    axis.text = element_text(size = 10),
+    axis.title = element_text(size = 12),
+    title = element_text(size = 12)
+  )
+# ggsave("fig2c.png", width = 7.2, height = 6.5,dpi = 300)
+rm(plot_list_wt)
+```  
+
+### Fig. 2H N-responsiveness of sub-pops
+
+See 6.2.Sub-pop_Analysis.Rmd, Section 3.3
+
+
+## 5. Figure 3: Regulation of cell-type-specific responses
+
+### Fig3A. Exp of TFs and their targets in each cell type
+
+```{r}
+wt <- FindVariableFeatures(wt, assay = "RNA")
+var.features <- VariableFeatures(wt, assay = "RNA")
+wt <- AddModuleScore(wt, features = list(var.features), name = "Variable_Genes", assay = "RNA")
+
+set.seed(123)
+rdn_gene1 <- sample(rownames(int_arab), length(intersect(nxt_root, rownames(int_arab))))
+wt <- AddModuleScore(wt, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+```
+
+
+```{r}
+wt <- AddModuleScore(wt, features = list(alvarez20_dir_up), name = "NLP7_dir_targets_up_Alvarez20", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir_down), name = "NLP7_dir_targets_down_Alvarez20", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga1_targets_up), name = "TGA1_targets_up_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga1_targets_down), name = "TGA1_targets_down_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga4_targets_up), name = "TGA4_targets_up_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga4_targets_down), name = "TGA4_targets_down_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_indir_up), name = "NLP7_indir_targets_Up_Alvarez20", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_indir_down), name = "NLP7_indir_targets_Down_Alvarez20", assay = "RNA")
+
+wt <- AddModuleScore(wt, features = list(at_n_res_sig_up), name = "N_Res_Up", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(at_n_res_sig_down), name = "N_Res_Down", assay = "RNA")
+```
+
+
+```{r, fig.width=7.2, fig.height=4}
+features <- c("nxt_root1", "N_Res_Up1","N_Res_Down1","AT4G24020","NLP7_dir_targets_up_Alvarez201","NLP7_dir_targets_down_Alvarez201","AT5G65210","TGA1_targets_up_Brooks191","TGA1_targets_down_Brooks191","AT5G10030","TGA4_targets_up_Brooks191","TGA4_targets_down_Brooks191", "Variable_Genes1","Random_Genes_11")
+features_labels <- c("N_Res_Genes","At N_DEGs_Up","At N_DEGs_Down", "NLP7","NLP7 Targets_Up","NLP7 Targets_Down","TGA1","TGA1 Targets_Up","TGA1 Targets_Down","TGA4","TGA4 Targets_Up","TGA4 Targets_Down","Variable_Genes","Random_Genes")
+
+DotPlot(subset(wt, subset = celltype_v1.1 %in% c("Cortex", "Endodermis", "Pericycle")), 
+        group.by = "celltype_v1.3",
+        split.by = "nitrate",
+        features = features, 
+        assay = "RNA",
+        cols = "RdBu",
+        dot.scale = 5) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1,size = 12),
+        axis.text.y = element_text(size = 12),
+        legend.text = element_text(size = 10)) +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  scale_x_discrete(labels = features_labels) +
+  labs(x = "", y = "")
+# ggsave("fig3a.svg", width = 7.2, height = 4)
+```
+
+### Fig3B,C NLP7 and TGA targets overlap with DEGs in each cell type
+
+DEGs in main or responsive sub-population
+
+```{r}
+cortex_de_main <- de_geno_list[["Col0"]][["Cortex"]] %>% 
+  filter(FM_threshold != "Not Sig")  %>%
+  pull(gene)
+cortex_de_sub <- de_geno_list[["Col0"]][["Cortex_Res"]] %>% 
+  filter(FM_threshold != "Not Sig")  %>%
+  pull(gene) 
+cortex_genes <- unique(c(cortex_de_main, cortex_de_sub))
+
+peri_de_main <- de_geno_list[["Col0"]][["Pericycle"]] %>%
+  filter(FM_threshold != "Not Sig")  %>%
+  pull(gene)
+peri_de_sub <- de_geno_list[["Col0"]][["Pericycle_Res"]] %>%
+  filter(FM_threshold != "Not Sig")  %>%
+  pull(gene)
+peri_genes <- unique(c(peri_de_main, peri_de_sub))
+
+endo_de_main <- de_geno_list[["Col0"]][["Endodermis"]] %>%
+  filter(FM_threshold != "Not Sig")  %>%
+  pull(gene)
+endo_de_sub <- de_geno_list[["Col0"]][["Endodermis_Res"]] %>%
+  filter(FM_threshold != "Not Sig")  %>%
+  pull(gene) 
+endo_genes <- unique(c(endo_de_main, endo_de_sub))
+```
+
+```{r, fig.height=3, fig.width=7}
+# generate each plot as grob
+p_nlp7 <- upset_to_grob(rownames(wt), list(
+  "Cortex"          = cortex_genes,
+  "Pericycle"       = peri_genes,
+  "Endodermis"      = endo_genes,
+  "NLP7 DirTargets" = alvarez20_dir_n))
+
+p_tga_both <- upset_to_grob(rownames(wt), list(
+  "Cortex"       = cortex_genes,
+  "Pericycle"    = peri_genes,
+  "Endodermis"   = endo_genes,
+  "TGA1/4 Targets" = unique(c(tga1_targets, tga4_targets))))
+
+# combine
+plot_grid(
+  p_nlp7, p_tga_both,
+  ncol = 2
+)
+
+# ggsave("fig3bc.svg", width = 7, height = 3, bg = "transparent")
+# ggsave("fig3bc-long.svg", width = 7, height = 12, bg = "transparent")
+
+```
+
+### Fig3D: Show NLP7 targets that are enriched and responsive in specific cell types
+
+get specificity and responsiveness dataframe of all genes from 7.1.Specificity_Responsiveness
+```{r}
+df_spec_res <- read_csv(paste0(results_dir, "wt_spec_res.csv")) %>% 
+  mutate(GeneName = mapIds(org.At.tair.db, keys = GeneID, column = "SYMBOL", keytype = "TAIR"),
+         Description = mapIds(org.At.tair.db, keys = GeneID, column = "GENENAME", keytype = "TAIR"),
+         TARGET_Class = case_when(
+           GeneID %in% alvarez20_dir_c1_up ~ "Class1A",
+           GeneID %in% alvarez20_dir_c1_down ~ "Class1B",
+           GeneID %in% alvarez20_dir_c2_up ~ "Class2A",
+           GeneID %in% alvarez20_dir_c2_down ~ "Class2B",
+           GeneID %in% alvarez20_dir_c3_up ~ "Class3A",
+           GeneID %in% alvarez20_dir_c3_down ~ "Class3B",
+           TRUE ~ "Other"
+         ),
+         ChIP_Target = case_when(
+           GeneID %in% marchive13 ~ "Y",
+           TRUE ~ "N")
+  )
+
+nlp_spec_res <- df_spec_res %>%
+  filter(GeneID %in% alvarez20_dir,
+         category == "Enrich.Res")  
+# write_csv(nlp_spec_res, paste0(results_dir, "nlp7_dir_targets_spec_res.csv"))
+
+nlp_spec_res <- readxl::read_excel(paste0(results_dir, "nlp7_dir_targets_spec_res.xlsx")) #manually updated some gene names
+```
+
+```{r}
+wt$celltype_n <- paste(wt$celltype_v1.1, wt$nitrate, sep = "-")
+celltype_n_order <- paste0(rep(celltype_levels_v1.1, each = 2), "-", rep(c("1mM", "10mM")))
+Idents(wt) <- "celltype_n"
+avgexp.wt <- AverageExpression(wt, return.seurat = T, assay = "RNA", layer = "data")
+avgexp.wt <- ScaleData(avgexp.wt, features = alvarez20_dir_n)
+```
+
+```{r}
+Idents(wt) <- "celltype_v1.1"
+wt <- AddModuleScore(wt, features = list(alvarez20_dir_c1_up), name = "NLP7_dir_targets_class1A", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir_c1_down), name = "NLP7_dir_targets_class1B", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir_c2_up), name = "NLP7_dir_targets_class2A", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir_c2_down), name = "NLP7_dir_targets_class2B", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir_c3_up), name = "NLP7_dir_targets_class3A", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir_c3_down), name = "NLP7_dir_targets_class3B", assay = "RNA")
+```
+
+Generally speaking, NLP7 targets are expressed in the same cell types as NLP7, and NLP7 activated genes are enriched in HN. Unexpectedly, NLP7 repressed genes also seem to be up-regulated at HN.
+```{r}
+DotPlot(wt, 
+        c("AT4G24020","NLP7_dir_targets_class1A1","NLP7_dir_targets_class2A1","NLP7_dir_targets_class3A1","NLP7_dir_targets_class1B1","NLP7_dir_targets_class2B1","NLP7_dir_targets_class3B1"), 
+        split.by = "nitrate", cols = "RdBu") +
+  scale_x_discrete(labels = c("NLP7","Class1A","Class2A","Class3A","Class1B","Class2B","Class3B")) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))
+```
+
+NLP7 directly induced targets that are enriched and responsive (Up) in specific cell types (unique to cortex/endodermis/pericycle or their Res sub-population.)
+
+```{r,fig.width=7.5, fig.height=4.5}
+goi_toplot <- readxl::read_excel(paste0(ref_dir, "GOI.xlsx"), sheet = "NLP7_Res_Enrich") %>%
+  rownames_to_column(var = "Number") %>% 
+  mutate(Number = as.numeric(Number))
+
+function_delimiter <- c()
+for (i in unique(goi_toplot$Role)) {
+  print(i)
+  function_delimiter <- c(function_delimiter, 0.5 + as.numeric(max(goi_toplot$Number[goi_toplot$Role ==
+        i])))
+}
+
+p <- DotPlot(subset(wt, subset = celltype_v1.1 %in% c("Cortex", "Endodermis", "Pericycle")),
+  features = goi_toplot$GeneID,
+  group.by = "celltype_v1.3",
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = goi_toplot$GeneName) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45, hjust = 1, size = 10
+    ),
+    axis.text.y = element_text(size = 12),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  ) +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  geom_vline(xintercept = function_delimiter, linetype = 3) +
+  geom_text(
+    data = goi_toplot %>%
+      dplyr::group_by(Role) %>%
+      dplyr::summarise(
+        midpoint = (min(Number) + max(Number)) / 2
+      ),
+    aes(x = midpoint, y = Inf, label = Role),
+    size = 10 ,size.unit = "pt"
+  ) +
+  coord_cartesian(clip = "off") 
+
+
+tf_dot <- goi_toplot %>%
+  dplyr::select(GeneID, ChIP_Target, NLP7_DirTargets, TGA1_DirTargets, TGA4_DirTargets) %>%
+  tidyr::pivot_longer(
+    -GeneID,
+    names_to = "TF",
+    values_to = "Target"
+  ) %>%
+  dplyr::mutate(
+    TF = dplyr::case_when(
+      TF == "ChIP_Target"  ~ "NLP7_ChIP",
+      TF == "NLP7_DirTargets"  ~ "NLP7",
+      TF == "TGA1_DirTargets"  ~ "TGA1",
+      TF == "TGA4_DirTargets"  ~ "TGA4"
+    ),
+    is_target = Target != "N"
+  ) %>% 
+  mutate(TF = factor(TF, levels = c("NLP7_ChIP", "NLP7", "TGA1", "TGA4")))
+
+p_tf <- ggplot(tf_dot, aes(GeneID, TF)) +
+  geom_point(
+    aes(shape = is_target, color = Target),
+    size = 2.5,
+    stroke = 0.6
+  ) +
+  scale_shape_manual(values = c(`FALSE` = 1, `TRUE` = 16)) +
+  scale_color_manual(
+    values = c(Up = "#d7191c", Down = "#2c7bb6", Y = "black" ,N = "grey80")
+  ) +
+  scale_x_discrete(limits = goi_toplot$GeneID) +
+  theme_minimal() +
+  theme(
+    axis.text.x  = element_blank(),
+    axis.title   = element_blank(),
+    panel.grid   = element_blank(),
+    legend.position = "none"
+  )
+
+p / p_tf + plot_layout(heights = c(4, 0.8)) + 
+  plot_annotation(caption = "NLP7 directly activated genes that are enriched and responsive in specific cell types") 
+# ggsave("fig3c.svg", width = 7.5, height = 4.5)
+```
+
+```{r, fig.width=7.5, fig.height=7}
+goi_toplot <- readxl::read_excel(paste0(ref_dir, "GOI.xlsx"), sheet = "NLP7_Res_Enrich") %>%
+  rownames_to_column(var = "Number") %>% 
+  mutate(Number = as.numeric(Number))
+
+function_delimiter <- c()
+for (i in unique(goi_toplot$Role)) {
+  print(i)
+  function_delimiter <- c(function_delimiter, 0.5 + as.numeric(max(goi_toplot$Number[goi_toplot$Role ==
+        i])))
+}
+Idents(wt) <- "celltype_v1.3"
+levels(wt) <- celltype_levels_v1.3
+
+p <- DotPlot(wt,
+  features = goi_toplot$GeneID,
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = goi_toplot$GeneName) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45, hjust = 1, size = 10
+    ),
+    axis.text.y = element_text(size = 12),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  ) +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  geom_vline(xintercept = function_delimiter, linetype = 3) +
+  geom_text(
+    data = goi_toplot %>%
+      dplyr::group_by(Role) %>%
+      dplyr::summarise(
+        midpoint = (min(Number) + max(Number)) / 2
+      ),
+    aes(x = midpoint, y = Inf, label = Role),
+    size = 10 ,size.unit = "pt"
+  ) +
+  coord_cartesian(clip = "off") 
+
+
+tf_dot <- goi_toplot %>%
+  dplyr::select(GeneID, ChIP_Target, NLP7_DirTargets, TGA1_DirTargets, TGA4_DirTargets) %>%
+  tidyr::pivot_longer(
+    -GeneID,
+    names_to = "TF",
+    values_to = "Target"
+  ) %>%
+  dplyr::mutate(
+    TF = dplyr::case_when(
+      TF == "ChIP_Target"  ~ "NLP7_ChIP",
+      TF == "NLP7_DirTargets"  ~ "NLP7",
+      TF == "TGA1_DirTargets"  ~ "TGA1",
+      TF == "TGA4_DirTargets"  ~ "TGA4"
+    ),
+    is_target = Target != "N"
+  ) %>% 
+  mutate(TF = factor(TF, levels = c("NLP7_ChIP", "NLP7", "TGA1", "TGA4")))
+
+p_tf <- ggplot(tf_dot, aes(GeneID, TF)) +
+  geom_point(
+    aes(shape = is_target, color = Target),
+    size = 2.5,
+    stroke = 0.6
+  ) +
+  scale_shape_manual(values = c(`FALSE` = 1, `TRUE` = 16)) +
+  scale_color_manual(
+    values = c(Up = "#d7191c", Down = "#2c7bb6", Y = "black" ,N = "grey80")
+  ) +
+  scale_x_discrete(limits = goi_toplot$GeneID) +
+  theme_minimal() +
+  theme(
+    axis.text.x  = element_blank(),
+    axis.title   = element_blank(),
+    panel.grid   = element_blank(),
+    legend.position = "none"
+  )
+
+p / p_tf + plot_layout(heights = c(4, 0.8)) + 
+  plot_annotation(caption = "NLP7 directly activated genes that are enriched and responsive in cortex/endo/pericycle") 
+# ggsave("S.fig3c.svg", width = 7.5, height = 7)
+```
+
+## 6. Figure 4A: sub-populations in mutants
+
+Sub-populations are present in mutants show UMAPs
+
+```{r}
+plot_list_nlp7 <- readRDS(paste0(results_dir, "6.1.Sub_pop_Responsive_plot_list_nlp7.rds"))
+plot_list_anac032 <- readRDS(paste0(results_dir, "6.1.Sub_pop_Responsive_plot_list_anac032.rds"))
+```
+
+```{r, fig.width = 7.2, fig.height = 4}
+(plot_list_nlp7[["Cortex"]][["correlation"]][[3]] + labs(title = "Cortex", y = "nlp7") + theme(axis.title.x = element_blank(), axis.title.y = element_text(face = "italic")) )+
+  (plot_list_nlp7[["Endodermis"]][["correlation"]][[3]] + labs(title = "Endodermis") + theme(axis.title.x = element_blank(),axis.title.y = element_blank())) +
+  (plot_list_nlp7[["Pericycle"]][["correlation"]][[3]] + labs(title = "Pericycle") + theme(axis.title.x = element_blank(),axis.title.y = element_blank())) +
+  (plot_list_nlp7[["Cortex"]][["correlation"]][[4]] + labs(title = "") + theme(axis.text.x = element_blank(), axis.text.y = element_blank(),axis.title.x = element_blank())) +
+  (plot_list_anac032[["Cortex"]][["correlation"]][[3]] + labs(title = "", y = "anac032") + theme( axis.title.y = element_text(face = "italic")))+
+  (plot_list_anac032[["Endodermis"]][["correlation"]][[3]] + labs(title = "")+ theme(axis.title.y = element_blank())) +
+  (plot_list_anac032[["Pericycle"]][["correlation"]][[3]] + labs(title = "")+ theme(axis.title.y = element_blank())) +
+  plot_layout(ncol = 4) &
+  theme(
+    axis.text = element_text(size = 10),
+    axis.title = element_text(size = 12),
+    title = element_text(size = 14)
+  )
+
+# ggsave("fig4a_umaps.svg", width = 7.2, height = 4)
+```
+
+```{r}
+rm(plot_list_nlp7)
+rm(plot_list_anac032)
+```
+
+## 6. Figure 4B
+
+Alluvial plot showing cell-type-specificity of NLP7 targets are remained in mutants. See 9.1.MutantAnalysis_sc.Rmd
+
+## 6. Fig 4C. Changes in gene responsiveness in mutants
+
+```{r}
+goi_toplot <- readxl::read_excel(paste0(ref_dir, "GOI.xlsx"), sheet = "NLP7_Res_Enrich") %>%
+  rownames_to_column(var = "Number") %>% 
+  mutate(Number = as.numeric(Number))
+
+int_arab$genotype_ct <- paste(int_arab$celltype_v1.1, int_arab$genotype, sep = "-")
+
+```
+
+```{r, fig.width=5, fig.height=4}
+Idents(int_arab) <- "celltype_v1.1"
+# goi_toplot <- readxl::read_excel(paste0(ref_dir, "GOI.xlsx"), sheet = "CT_Functions") %>%
+  # dplyr::filter(Include == "Y") 
+
+p1 <- DotPlot(subset(int_arab, subset = celltype_v1.1 %in% c("Cortex", "Endodermis","Pericycle")),
+  features = goi_toplot$GeneID,
+  cols = "RdBu",
+  group.by = "genotype_ct"
+) +
+  scale_x_discrete(labels = goi_toplot$GeneName) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  ) +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) 
+
+
+```
+
+
+```{r,fig.width=7.2, fig.height=7}
+de_celltype_list <- de_geno_list[["Col0"]] 
+
+lfc_goi_wt <- map_dfr(celltype_levels_v1.1, function(celltype) {
+    df <- de_celltype_list[[celltype]] %>% 
+      filter(gene %in% goi_toplot$GeneID)
+
+    df %>%
+        dplyr::select(gene, FM_lfc, FM_padj) %>%
+        dplyr::mutate(celltype = celltype) %>%
+        dplyr::mutate(sig_label = case_when(FM_padj < 0.001 ~ "***", FM_padj < 0.01 ~
+            "**", FM_padj < 0.05 ~ "*", TRUE ~ ""))
+})
+
+de_celltype_list <- de_geno_list[["nlp7"]]  
+
+lfc_goi_nlp7 <- map_dfr(celltype_levels_v1.1, function(celltype) {
+    df <- de_celltype_list[[celltype]] %>% 
+      filter(gene %in% goi_toplot$GeneID)
+
+    df %>%
+        dplyr::select(gene, FM_lfc, FM_padj) %>%
+        dplyr::mutate(celltype = celltype) %>%
+        dplyr::mutate(sig_label = case_when(FM_padj < 0.001 ~ "***", FM_padj < 0.01 ~
+            "**", FM_padj < 0.05 ~ "*", TRUE ~ ""))
+})
+
+de_celltype_list <- de_geno_list[["anac032"]]  
+
+lfc_goi_anac032 <- map_dfr(celltype_levels_v1.1, function(celltype) {
+    df <- de_celltype_list[[celltype]] %>% 
+      filter(gene %in% goi_toplot$GeneID)
+
+    df %>%
+        dplyr::select(gene, FM_lfc, FM_padj) %>%
+        dplyr::mutate(celltype = celltype) %>%
+        dplyr::mutate(sig_label = case_when(FM_padj < 0.001 ~ "***", FM_padj < 0.01 ~
+            "**", FM_padj < 0.05 ~ "*", TRUE ~ ""))
+})
+
+lfc_goi <- bind_rows(
+    lfc_goi_wt %>% mutate(genotype = "Col0"),
+    lfc_goi_nlp7 %>% mutate(genotype = "nlp7"),
+    lfc_goi_anac032 %>% mutate(genotype = "anac032")
+)
+head(lfc_goi)
+```
+
+```{r, fig.width=4, fig.height=3}
+group_levels <- c(paste0(rep(celltype_levels_v1.1, each = 3), "-", c("anac032","Col0", "nlp7")))
+p2 <- lfc_goi %>% 
+  filter(celltype %in% c("Cortex", "Endodermis","Pericycle"),
+         gene != "AT1G76520") %>%
+    dplyr::mutate(
+      group = factor(paste0(celltype, "-", genotype), levels = group_levels),
+      gene = factor(gene, levels =  goi_toplot$GeneID, labels =  goi_toplot$GeneName)) %>%
+  ggplot(aes(x = gene, y = group, fill = FM_lfc)) + 
+  geom_tile(color = "white") +
+  geom_text(aes(label = sig_label), size = 3, color = "black") + 
+  scale_fill_gradient2(low = "#2c7bb6",
+    mid = "white", high = "#d7191c", midpoint = 0, name = "log2 FC",oob = scales::squish) +
+  theme_minimal(base_size = 11) + 
+  theme(axis.text.x = element_text(angle = 90, hjust = 1), 
+        axis.title.x = element_blank(), 
+        axis.title.y = element_blank(),) +
+    labs(title = "Log2FC (HN/LN)", fill = "log2 FC")
+```
+
+```{r, fig.width=12, fig.height=4}
+p1 + p2 & theme(legend.position = "top")
+# ggsave("fig4c.svg", width = 12, height = 4)
+```
+
+### Dodged dot plot
+
+```{r, fig.width=10, fig.height=4}
+p <- DotPlot(
+  subset(int_arab, subset = celltype_v1.1 %in% c("Cortex", "Endodermis","Pericycle")),
+  features = goi_toplot$GeneID,
+  group.by = "genotype_ct",
+  split.by = "nitrate"
+)
+
+df <- p$data %>%
+  separate(id, into = c("celltype", "genotype","nitrate"), sep = "[-_]", remove = FALSE) %>%
+  mutate(
+    nitrate = factor(nitrate, levels = c("1mM", "10mM")),
+    group = paste(celltype, genotype, sep = "-")
+  ) %>% 
+  group_by(features.plot) %>%
+  mutate(
+    avg.exp.log = log1p(avg.exp),
+    avg.exp.scaled.true = scale(avg.exp.log)[,1],
+    avg.exp.scaled.true = pmax(pmin(avg.exp.scaled.true, 2.5), -2.5)  # clip
+  ) %>%
+  ungroup()
+
+
+sig_df <- lfc_goi %>%
+  filter(celltype %in% c("Cortex", "Endodermis","Pericycle")) %>%
+  dplyr::rename(features.plot = gene) %>%
+  dplyr::mutate(
+    group = paste(celltype, genotype, sep = "-")
+  ) %>%
+  dplyr::filter(features.plot %in% df$features.plot) %>%
+  dplyr::select(features.plot, group, sig_label)
+
+ggplot(df, aes(x = features.plot, y = group)) +
+  geom_point(
+    aes(size = pct.exp, color = avg.exp.scaled.true, group = nitrate),
+    position = position_dodge(width = 0.6)
+  ) +
+  geom_text(
+    data = sig_df,
+    aes(x = features.plot, y = group, label = sig_label),
+    inherit.aes = FALSE,
+    vjust = -0.8,   # move above dots
+    size = 3
+  ) +
+  scale_x_discrete(labels = goi_toplot$GeneName) +
+  scale_color_distiller(
+    palette = "RdBu",
+    limits = c(-2.5, 2.5)
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    axis.title = element_blank(),
+    legend.position = "top"
+  )+
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) 
+
+# ggsave("fig4c.svg", width = 10, height = 4)
+```
+
+### fold changes in mutants
+
+```{r}
+de_geno_list <- readRDS(paste0(results_dir, "DE_arab_v1.2_tom_v1.0.rds"))
+celltype_levels_v1.1 <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Cortex", "Endodermis", "Pericycle", "Procambium", "Phloem", "Xylem")
+
+de_arab_all <- data.frame()
+for (i in c("Col0","anac032","nlp7")) {
+  de_celltype_list <- de_geno_list[[i]]
+  lfc_all <- map_dfr(celltype_levels_v1.1, function(celltype) {
+    df <- de_celltype_list[[celltype]]
+
+    df %>%
+        dplyr::select(gene, FM_lfc, FM_padj) %>%
+        dplyr::mutate(celltype = celltype) %>%
+        dplyr::mutate(sig_label = case_when(FM_padj < 0.001 ~ "***", FM_padj < 0.01 ~
+            "**", FM_padj < 0.05 ~ "*", TRUE ~ ""))
+})
+  lfc_all$genotype <- i
+  de_arab_all <- bind_rows(de_arab_all, lfc_all)
+}
+de_arab_all <- de_arab_all %>% 
+  mutate(celltype = factor(celltype, levels = celltype_levels_v1.1),
+         genotype = factor(genotype, levels = c("anac032","Col0","nlp7")))
+head(de_arab_all)
+```
+
+```{r}
+goi_clean <- goi_toplot %>%
+  separate(celltype, into = c("celltype", "Res")) %>%
+  select(GeneID, celltype, GeneName)
+
+lfc_goi_all <- de_arab_all %>% 
+  inner_join(
+    goi_clean,
+    by = c("gene" = "GeneID", "celltype" = "celltype")
+  ) %>% 
+  mutate(gene = factor(gene, levels = goi_toplot$GeneID, labels = goi_toplot$GeneName))
+head(lfc_goi_all)
+```
+
+```{r, fig.width=7, fig.height=7}
+lfc_goi_all %>% 
+  ggplot(aes(x = genotype, y = FM_lfc, fill = genotype)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  facet_wrap(~gene,ncol = 4, scales = "free_y") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), 
+        axis.title.x = element_blank(), 
+        axis.title.y = element_blank()) +
+  labs(title = "Log2 Fold Changes (HN/LN) in different genotypes")
+# ggsave("S.fig4c.svg", width = 7, height = 7, bg='transparent')
+```
+
+## NLP7 and TGA1/4 target expression in each cell type
+
+ What is the overlap of TGA1/4 targets and NLP7 targets by cell type in this analysis?
+
+```{r}
+ggvenn(list(
+  "NLP7 direct" = alvarez20_dir,
+  "TGA1 direct" = tga1_targets,
+  "TGA4 direct" = tga4_targets
+), fill_color = venn_cols, show_percentage = FALSE)
+```
+### expressions
+
+```{r, fig.height=5, fig.width=4.5}
+features <- c("AT4G24020","NLP7_dir_targets_up_Alvarez201","NLP7_dir_targets_down_Alvarez201",
+              "AT5G65210","TGA1_targets_up_Brooks191","TGA1_targets_down_Brooks191",
+              "AT5G10030","TGA4_targets_up_Brooks191","TGA4_targets_down_Brooks191")
+features_labels <- c("NLP7","NLP7 Targets_Up","NLP7 Targets_Down",
+                     "TGA1","TGA1 Targets_Up","TGA1 Targets_Down",
+                     "TGA4","TGA4 Targets_Up","TGA4 Targets_Down")
+
+DotPlot(wt, 
+        group.by = "celltype_v1.1",
+        split.by = "nitrate",
+        features = features, 
+        assay = "RNA",
+        cols = "RdBu",
+        dot.scale = 5) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+        axis.text.y = element_text(size = 10),
+        legend.text = element_text(size = 10)) +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  scale_x_discrete(labels = features_labels) +
+  labs(x = "", y = "")
+```
+
+### DEGs that are NLP7/TGA1/TGA4 targets:
+
+see analysis of all genotypes in 9.1.MutantAnalysis_sc.Rmd
+
+wt only:
+```{r}
+nlp7_only <- setdiff(alvarez20_dir, c(tga1_targets, tga4_targets))
+tga_only <- unique(setdiff(c(tga1_targets, tga4_targets), alvarez20_dir))
+shared <- intersect(alvarez20_dir, unique(c(tga1_targets, tga4_targets)))
+```
+
+
+```{r, fig.width=4, fig.height=3}
+de_arab %>% 
+  mutate(category = case_when(
+    gene %in% nlp7_only ~ "NLP7_only",
+    gene %in% tga_only ~ "TGA_only",
+    gene %in% shared ~ "Shared",
+    TRUE ~ "Other"
+  )) %>% 
+  filter(celltype %in% celltype_levels_v1.1,
+         category != "Other",
+         FM_threshold != "Not Sig") %>% 
+  group_by(celltype,category) %>% 
+  summarise(n = n(), .groups = 'drop') %>% 
+  mutate(celltype = factor(celltype, levels = celltype_levels_v1.1),
+       category = factor(category, levels = c("NLP7_only","TGA_only", "Shared"))) %>% 
+  ggplot(aes(x = celltype, y = n, fill = category))+
+  geom_bar(stat = "identity", position = "dodge")+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))+
+  labs(y = "Number of DEGs")
+# ggsave("wt_nlp_tga.svg", width = 4, height = 3)
+```
+
+
+DEGs: see 9.1

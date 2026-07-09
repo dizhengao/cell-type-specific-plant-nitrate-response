@@ -1,0 +1,1073 @@
+---
+title: "2.2 Annotation"
+author: "ZD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE)
+```
+
+Aim:
+
+Annotation of the integrated seurat objects using the following information: 
+
+- Label transfer predictions from reference seurat object (See 2.0 Label_transfer) 
+- ICI (Index of Cell Identity) scores (See 2.1.ICI_Calculation) 
+- Top variable genes
+
+Input:
+
+1.  Filtered, integrated, doublet-removed seurat object with label transfer results:
+
+-   `int_arab_transfer_2.0.rds`
+
+2.  ICI table
+
+-   `ici_scores.csv`
+-   `ici_scores_dev.csv`
+
+Output:
+
+- Annotated seurat object `arab_annotated_2.2.rds`, description of the new columns in the metadata: 
+  - celltype.shahan: predicted labels from shahan2022 root atlas. Contain very detailed annotations as defined in the original root atlas. 
+  - celltype.lt: simplified version of above. 
+  - celltype_v1.0: based on 70% consensus of predicted labels after label transfer, then refined based on: 1) dev. stages, 2) ICI scores, and 3) marker gene expressions. 
+  - celltype_v1.1: Simplified version of celltype_v1.0 based on large cell types/stages.
+
+## 0. Load libraries
+
+```{r}
+suppressMessages({
+  library(Seurat)
+  library(patchwork)
+  library(plotly)
+  library(knitr)
+  library(org.At.tair.db)
+  library(RColorBrewer)
+  library(ggalluvial)
+  library(Seurat.utils)
+  library(tidyverse)
+})
+theme_set(theme_classic())
+
+source("../Functions.R")
+
+samples_order <- c("Col0_1mM_1", "Col0_1mM_2", "Col0_10mM_1", "Col0_10mM_2", "anac032_1mM_1",
+    "anac032_1mM_2", "anac032_10mM_1", "anac032_10mM_2", "nlp7_1mM_2", "nlp7_10mM_1",
+    "nlp7_10mM_2")
+
+ref_dir <- "../../references/"
+saverds <- TRUE
+
+curated_markers <- readxl::read_excel('../../references/Markers_Curated.xlsx',sheet = 'CellType') %>%
+  filter(!is.na(CellGroup)) %>% 
+  filter(!duplicated(GeneID)) %>% 
+  rownames_to_column(var = "Number") %>% 
+  dplyr::mutate(Number = as.numeric(row_number()))
+```
+
+
+## 1. Load label transfer and ICI predictions
+
+### 1.1 Label transfer
+
+Label transfer was performed on HPC. See `2.0.Label_Transfer.Rmd` for details
+
+```{r}
+int_arab.transfer <- readRDS(file = paste0("../../results/int_arab_transfer_2.0.rds")) 
+int_arab.transfer[["RNA"]] <- JoinLayers(int_arab.transfer[["RNA"]])
+DefaultAssay(int_arab.transfer) <- "RNA"
+int_arab.transfer <- NormalizeData(int_arab.transfer)
+
+```
+
+```{r}
+unique(int_arab.transfer$celltype.shahan)
+```
+Simplify cell types to the major ones, and shorten some of the names.
+
+```{r}
+int_arab.transfer@meta.data <- int_arab.transfer@meta.data %>%
+  mutate(celltype.lt = case_when(
+    celltype.shahan %in% c("Xylem Pole Pericycle", "Phloem Pole Pericycle") ~ "Pericycle",
+    celltype.shahan %in% c("Protophloem", "Metaphloem & Companion Cell") ~ "Phloem",
+    celltype.shahan %in% c("Lateral Root Cap") ~ "LRC",
+    celltype.shahan %in% c("Protoxylem", "Metaxylem") ~ "Xylem",
+    celltype.shahan %in% c("Quiescent Center") ~ "QC",
+    TRUE ~ celltype.shahan
+  ))
+
+DimPlot(int_arab.transfer,group.by = "celltype.lt",label = T,label.box = T,repel = T)
+```
+
+
+### 1.2 ICI scores
+
+ICI calculation was performed in `2.1.ICI_Calculation.Rmd`.
+
+```{r}
+ici <- read.csv("../../results/ici_scores.csv")
+
+head(ici)
+```
+
+Add to metadata
+```{r}
+ici_filter <- ici %>%
+  dplyr::filter(analysis == "ATH1RNASeq") %>%
+  dplyr::filter(p_adj < 0.1) %>%
+  group_by(Cell) %>%
+  dplyr::filter(ici_score_norm == max(ici_score_norm)) %>%
+  dplyr::select(Cell, Cell_Type) %>%
+  dplyr::rename(celltype_ici = Cell_Type) %>%
+  column_to_rownames("Cell")
+
+head(ici_filter)
+
+int_arab.transfer <- AddMetaData(int_arab.transfer,
+                                        metadata = ici_filter,
+                                        col.name = "celltype_ici")
+```
+
+
+## 2. Refine clustering and Annotation
+
+```{r}
+DefaultAssay(int_arab.transfer) <- "SCT"
+int_arab.transfer <- FindClusters(int_arab.transfer, resolution = c(0.3,0.4,0.5,0.6,0.8)) 
+```
+
+Use alluvial plot to visualise consistence in clustering across different resolutions
+
+```{r}
+alluvial_data <- int_arab.transfer@meta.data %>%
+    rownames_to_column(var = "Cell") %>%
+    dplyr::select(Cell, SCT_snn_res.0.3, SCT_snn_res.0.4, SCT_snn_res.0.5, SCT_snn_res.0.6, SCT_snn_res.0.8, celltype.shahan) %>%
+    group_by(SCT_snn_res.0.3, SCT_snn_res.0.4, SCT_snn_res.0.5, SCT_snn_res.0.6, SCT_snn_res.0.8, celltype.shahan) %>%
+    summarise(Freq = n(), .groups = "drop") %>%
+    mutate(SCT_snn_res.0.3 = as.factor(as.numeric(as.character(SCT_snn_res.0.3))),
+           SCT_snn_res.0.4 = as.factor(as.numeric(as.character(SCT_snn_res.0.4))),
+           SCT_snn_res.0.5 = as.factor(as.numeric(as.character(SCT_snn_res.0.5))),
+           SCT_snn_res.0.6 = as.factor(as.numeric(as.character(SCT_snn_res.0.6))),
+           SCT_snn_res.0.8 = as.factor(as.numeric(as.character(SCT_snn_res.0.8)))
+           )
+```
+
+```{r, fig.height=8}
+alluvial_data %>%
+    ggplot(aes(y = Freq, axis1 = SCT_snn_res.0.3, axis2 = SCT_snn_res.0.4, axis3 = SCT_snn_res.0.5, axis4 = SCT_snn_res.0.6, axis5 = SCT_snn_res.0.8)) +
+    geom_alluvium(aes(fill = celltype.shahan), width = 1/12) +
+    geom_stratum(width = 1/12) +
+    geom_text(stat = "stratum", aes(label = after_stat(stratum))) +
+    scale_x_discrete(limits = c("0.3","0.4", "0.5", "0.6", "0.8"), expand = c(.05, .05)) +
+    labs(y = "Number of Cells", fill = "Shahan et al. Cell Types") +
+    ggtitle("Alluvial Plot of Clustering Resolution Comparison")
+```
+
+```{r, fig.width=8, fig.height=8}
+int_arab.transfer@meta.data$seurat_clusters <- int_arab.transfer@meta.data$SCT_snn_res.0.4
+
+(DimPlot(int_arab.transfer,group.by = "seurat_clusters",label = T,label.box = T,repel = T) +NoLegend()) +
+  (DimPlot(int_arab.transfer,group.by = "celltype_ici",label = T,label.box = T,repel = T) +NoLegend()) +
+  (DimPlot(int_arab.transfer,group.by = "celltype.shahan",label = T,label.box = T,repel = T) +NoLegend()) +
+  (DimPlot(int_arab.transfer,group.by = "time.anno.Li",label = T,label.box = T,repel = T) +NoLegend())
+```
+
+Make barplots to check distribution of cell type predictions in each cluster
+
+```{r,fig.width=8.5,fig.height=12}
+meta <- int_arab.transfer@meta.data
+
+p1 <- ggplot(meta, aes(fill=celltype.lt, x=seurat_clusters)) + 
+  geom_bar() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) +
+  theme_classic() +
+  NoLegend()
+
+p2 <- ggplot(meta, aes(fill=celltype.lt, x=seurat_clusters)) + 
+  geom_bar(position = 'fill') +
+  ylab('Percentage') +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+
+p3 <- ggplot(meta, aes(fill=celltype.shahan, x=seurat_clusters)) + 
+  geom_bar() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) +
+  NoLegend()
+
+p4 <- ggplot(meta, aes(fill=celltype.shahan, x=seurat_clusters)) + 
+  geom_bar(position = 'fill') +
+  ylab('Percentage') +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+
+p5 <- ggplot(meta, aes(fill=celltype_ici, x=seurat_clusters)) + 
+  geom_bar() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) +
+  NoLegend()
+
+p6 <- ggplot(meta, aes(fill=celltype_ici, x=seurat_clusters)) + 
+  geom_bar(position = 'fill') +
+  ylab('Percentage') +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+
+p1 + p2 + p3 + p4 + p5 + p6 + plot_layout(ncol = 2) + plot_annotation(title = "Cell type predictions")
+```
+
+```{r}
+ggplotly(p4)
+```
+```{r}
+ggplotly(p6)
+```
+
+### 2.1 Clusters with clear cell type identities
+
+First, assign clusters with >70% of unique label transfer predictions or ICIs to that cell type. Combine columella, LRC and QC to Root Cap.
+
+```{r, fig.width=7.2, fig.height=4.5}
+Idents(int_arab.transfer) <- "seurat_clusters"
+
+int_arab.transfer <- RenameIdents(int_arab.transfer,
+                         "0" = "Root Cap",
+                         "1" = "Root Cap",
+                         "2" = "XPP",
+                         "3" = "Procambium",
+                         "4" = "Procambium",
+                         "5" = "Procambium", 
+                         "6" = "Trichoblast",
+                         "7" = "Xylem",
+                         "8" = "Metaphloem",
+                         "9" = "Pericycle",
+                         "10" = "10", 
+                         "11" = "XPP",
+                         "12" = "Endodermis",
+                         "13" = "Atrichoblast",
+                         "14" = "Trichoblast",
+                         "15" = "Cortex",
+                         "16" = "16",
+                         "17" = "PPP",
+                         "18" = "Cortex",
+                         "19" = "19",
+                         "20" = "Endodermis",
+                         "21" = "21",
+                         "22" = "Root Cap",
+                         "23" = "Atrichoblast",
+                         "24" = "Protophloem",
+                         "25" = "Protoxylem",
+                         "26" = "Trichoblast",
+                         "27" = "Root Cap",
+                         "28" = "28"
+                         )
+
+int_arab.transfer@meta.data$celltype_v1.0 <- Idents(int_arab.transfer)
+
+(DimPlot(int_arab.transfer,label = T,label.box = T,repel = T) + NoLegend()) +
+  (DimPlot(int_arab.transfer, group.by = "seurat_clusters", label = T, label.box = T,repel = T) + NoLegend())
+```
+
+### 2.2 Clusters with clear developmental identities
+
+Second, check dev stages.
+
+```{r,fig.width=8.5,fig.height=4}
+p1 <- ggplot(meta, aes(fill=time.anno.Li, x=seurat_clusters)) + 
+             geom_bar() +
+             theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) +
+  NoLegend()
+
+p2 <- ggplot(meta, aes(fill=time.anno.Li, x=seurat_clusters)) + 
+             geom_bar(position = 'fill') +
+             ylab('Percentage') +
+             theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+
+p1+p2 + plot_annotation(title = "Developmental stage predictions")
+
+# ggsave("Dev_stage_predictions.png", width = 8.5, height = 4)
+```
+
+
+```{r}
+ggplotly(p2)
+```
+
+Refine annotations based on developmental stages:
+
+- cluster 16: mixed cell type predictions, dev. stage label is predominantly proliferation  -> annotated as meristematic.
+- cluster 19: highly mixed cell type predictions but mostly in the proliferation domain, dev. labels are predominantly proximal lateral root cap and cells in the proliferation domain -> likely to be mixed young cells at the meristematic zone, so annotated as meristematic.
+
+```{r}
+meta %>% 
+  filter(seurat_clusters == 19) %>%
+  ggplot(aes(fill=time.anno.Li, x=celltype.shahan)) + 
+             geom_bar() +
+             ylab('Counts') +
+             theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))+ 
+             ggtitle("Cluster 19")
+```
+
+- cluster 28: atrichoblast in the proliferation domain and proximal lateral root cap -> annotated as meristematic.
+
+```{r}
+meta %>% 
+  filter(seurat_clusters == 28) %>%
+  ggplot(aes(fill=time.anno.Li, x=celltype.shahan)) + 
+             geom_bar() +
+             ylab('Counts') +
+             theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))+ 
+             ggtitle("Cluster 28")
+```
+
+```{r}
+Idents(int_arab.transfer) <- "celltype_v1.0"
+
+int_arab.transfer <- RenameIdents(int_arab.transfer,
+                         "16" = "Meristematic",
+                         "19" = "Meristematic",
+                         "28" = "Meristematic"
+                         )
+
+int_arab.transfer@meta.data$celltype_v1.0 <- Idents(int_arab.transfer)
+(DimPlot(int_arab.transfer,label = T,label.box = T,repel = T) + NoLegend()) +
+  (DimPlot(int_arab.transfer, group.by = "seurat_clusters", label = T, label.box = T,repel = T) + NoLegend())
+```
+
+### 2.3 Other unclear clusters
+
+#### Cluster 21
+
+Cluster 21 contains a mix of procambium, trichoblast and pericycle labels.
+
+```{r}
+meta %>% 
+  filter(seurat_clusters == 21) %>%
+  ggplot(aes(fill=time.anno.Li, x=celltype.shahan)) + 
+             geom_bar() +
+             ylab('Counts') +
+             theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) + 
+             ggtitle("Cluster 21")
+  
+```
+
+Check top markers. Note that we used RNA assay for most DE analysis in this study. Combine RNA layers and normalise to prepare the object for `FindConservedMarkers`.
+
+```{r}
+Idents(int_arab.transfer) <- "seurat_clusters"
+DefaultAssay(int_arab.transfer) <- "RNA"
+
+conserved_markers <- FindConservedMarkers(int_arab.transfer,
+                         ident.1 = 21,
+                         grouping.var = "sample",
+                         only.pos = FALSE)
+```
+
+```{r}
+# calculate the mean avg_log2FC of all samples
+conserved_markers$avg_log2FC <- rowMeans(conserved_markers %>% dplyr::select(ends_with("avg_log2FC")), na.rm = TRUE)
+conserved_markers$avg_pct.1 <- rowMeans(conserved_markers %>% dplyr::select(ends_with("pct.1")), na.rm = TRUE)
+conserved_markers$avg_pct.2 <- rowMeans(conserved_markers %>% dplyr::select(ends_with("pct.2")), na.rm = TRUE)
+
+conserved_markers <- conserved_markers %>% 
+  rownames_to_column(var = "gene") %>%
+  dplyr::select(gene, avg_log2FC, avg_pct.1, avg_pct.2, max_pval) 
+
+conserved_markers$symbol <- mapIds(org.At.tair.db,
+                                   keys=conserved_markers$gene,
+                                   column="SYMBOL",
+                                   keytype="TAIR",
+                                   multiVals="first")
+conserved_markers$GeneName <- mapIds(org.At.tair.db,
+                                     keys=conserved_markers$gene,
+                                     column="GENENAME",
+                                     keytype="TAIR",
+                                     multiVals="first")
+
+# sort by avg_log2FC and max_pval
+conserved_markers <- conserved_markers %>% 
+  arrange(desc(avg_log2FC), max_pval)
+
+head(conserved_markers, n=40)
+```
+Among the highly enriched markers, AT1G32450 (NPF7.3) is a transmembrane nitrate transporter known to be expressed in root pericycle cells under the control of MYB59 (also enriched in cluster 21) (Watanabe et al., 2020, PNAS https://www.pnas.org/doi/abs/10.1073/pnas.2013305117, and Lin et al., 2008, Plant Cell https://academic.oup.com/plcell/article/20/9/2514/6092518). It is involved in xylem transport of nitrate from root to shoot, K+ loading into the xylem, and also functions as a transporter of indole-3-butyric acid (IBA), a precursor of the major endogenous auxin indole-3-acetic acid (IAA). Its expression is induced by nitrate. (Watanabe2020, Lin2008 and Li et al., 2017, Plant Cell https://academic.oup.com/plcell/article/29/8/2016/6100417).
+
+```{r}
+Idents(int_arab.transfer) <- "celltype_v1.0"
+DotPlot(int_arab.transfer, features = c("AT1G32450","AT5G59780")) +
+  scale_color_distiller(palette = 'RdYlBu') +
+  scale_x_discrete(labels = c("NPF7.3", "MYB59")) 
+```
+```{r, fig.height=4.5, fig.width=3}
+Idents(int_arab) <- "seurat_clusters"
+DotPlot(int_arab, features = c("AT1G32450","AT5G59780")) +
+  scale_color_distiller(palette = 'RdYlBu') +
+  scale_x_discrete(labels = c("NPF7.3", "MYB59")) +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) 
+# ggsave("markers_cluster21.svg", width = 3, height = 4.5)
+```
+
+```{r, fig.height=8, fig.width=4}
+Idents(int_arab) <- "seurat_clusters"
+DotPlot(int_arab, features = c("AT1G32450","AT5G59780"),
+        split.by = "nitrate",
+        cols = "RdBu") +
+  scale_x_discrete(labels = c("NPF7.3", "MYB59")) +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) 
+ggsave("markers_cluster21_split.svg", width = 4, height = 8)
+```
+
+Based on the above information, we define cluster 21 as pericycle.
+
+```{r}
+Idents(int_arab.transfer) <- "celltype_v1.0"
+
+int_arab.transfer <- RenameIdents(int_arab.transfer,
+                         "21" = "Pericycle"
+                         )
+int_arab.transfer@meta.data$celltype_v1.0 <- Idents(int_arab.transfer)
+(DimPlot(int_arab.transfer,label = T,label.box = T,repel = T) + NoLegend()) +
+  (DimPlot(int_arab.transfer, group.by = "seurat_clusters", label = T, label.box = T,repel = T) + NoLegend())
+```
+
+#### Cluster 10
+
+Cluster 10 is consisted of a mix of cortex and trichoblast labels.
+
+```{r}
+meta %>% 
+  filter(seurat_clusters == 10) %>%
+  ggplot(aes(fill=time.anno.Li, x=celltype.shahan)) + 
+             geom_bar() +
+             ylab('Counts') +
+             theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)) + 
+             ggtitle("Cluster 10")
+  
+```
+
+```{r}
+meta %>% 
+  filter(seurat_clusters == 10) %>%
+  ggplot(aes(x = celltype.lt, fill = celltype_ici)) + 
+    geom_bar() + 
+    theme(axis.text.x = element_text(angle = 90,
+      vjust = 0.5, hjust = 1)) + 
+    labs(x = "Label transfer predictions", y = "Number of Cells",
+      fill = "ICI predictions") + 
+    ggtitle("Compare label transfer and ICI predictions for cluster 10")
+```
+
+Trichoblast and cortex markers are not very highly expressed in this cluster.
+
+```{r}
+tricho <- curated_markers %>% 
+  filter(CellGroup == "Trichoblast") %>% 
+  pull(GeneID)
+
+DotPlot(int_arab.transfer, tricho) +
+  scale_color_distiller(palette = 'RdYlBu') 
+```
+
+
+```{r}
+cor <- curated_markers %>% 
+  filter(CellGroup == "Cortex") %>% 
+  pull(GeneID)
+
+DotPlot(int_arab.transfer, cor) +
+  scale_color_distiller(palette = 'RdYlBu') 
+```
+
+Check top markers in the cluster.
+```{r}
+Idents(int_arab.transfer) <- "seurat_clusters"
+conserved_markers <- FindConservedMarkers(int_arab.transfer,
+                         ident.1 = 10,
+                         grouping.var = "sample",
+                         only.pos = FALSE)
+```
+
+```{r}
+# calculate the mean avg_log2FC of all samples
+conserved_markers$avg_log2FC <- rowMeans(conserved_markers %>% dplyr::select(ends_with("avg_log2FC")), na.rm = TRUE)
+conserved_markers$avg_pct.1 <- rowMeans(conserved_markers %>% dplyr::select(ends_with("pct.1")), na.rm = TRUE)
+conserved_markers$avg_pct.2 <- rowMeans(conserved_markers %>% dplyr::select(ends_with("pct.2")), na.rm = TRUE)
+
+conserved_markers <- conserved_markers %>% 
+  rownames_to_column(var = "gene") %>%
+  dplyr::select(gene, avg_log2FC, avg_pct.1, avg_pct.2, max_pval) 
+
+conserved_markers$symbol <- mapIds(org.At.tair.db,
+                                   keys=conserved_markers$gene,
+                                   column="SYMBOL",
+                                   keytype="TAIR",
+                                   multiVals="first")
+conserved_markers$GeneName <- mapIds(org.At.tair.db,
+                                     keys=conserved_markers$gene,
+                                     column="GENENAME",
+                                     keytype="TAIR",
+                                     multiVals="first")
+
+# sort by max_pval and avg_log2FC 
+conserved_markers <- conserved_markers %>% 
+  arrange(max_pval,desc(avg_log2FC))
+
+head(conserved_markers, n=40)
+```
+AT1G64780 (AMT1;2) was shown to be induced under nitrate deficient conditions, and expressed primarily in cortex under N deficiency and gradually shifted to endodermis when nitrate was supplied as the sole N source (https://www.sciencedirect.com/science/article/pii/S1674205217303003).
+```{r}
+Idents(int_arab.transfer) <- "celltype_v1.0"
+DotPlot(subset(int_arab.transfer, subset = genotype == "Col0"),"AT1G64780", split.by = "nitrate", cols = "RdBu") 
+```
+
+```{r}
+top_markers_10 <- conserved_markers %>% 
+  head(n=40) %>%
+  pull(gene)
+
+DotPlot(int_arab.transfer, top_markers_10[1:10]) +
+  scale_color_distiller(palette = 'RdYlBu') 
+```
+
+
+```{r}
+int_arab.transfer <- AddModuleScore(int_arab.transfer, features = list(top_markers_10), name = "cluster10_top")
+
+FeaturePlot(int_arab.transfer, features = "cluster10_top1")
+
+DotPlot(int_arab.transfer, features = "cluster10_top1")+
+  scale_color_distiller(palette = 'RdYlBu') 
+```
+
+
+Check cell types of the top marker genes in cluster10 based on the cell type markers calculated in Wendrich 2020, Table S1: Top differential expressed genes (DEG) for each cluster (cell type) individually versus the rest of the cells.
+
+```{r}
+marker_list <- readxl::read_excel(paste0(ref_dir, "Markers_Curated.xlsx"), sheet = 'wendrich2020_ST1')
+
+marker_list %>%
+    group_by(Cell_Type) %>%
+    summarise(n = n())
+
+```
+
+Only 6 out 40 genes were found to be enriched in a specific cell type in Wendrich2020 results. But many of them have been experimentally validated or experiments do not agree with the enriched cell type. e.g. AT1G07610 (MT1C) was observed universally in the mature region of roots, maybe also in root tip but the image was not very clear, and not in the elongation zone (https://nph.onlinelibrary.wiley.com/doi/10.1046/j.1469-8137.2003.00813.x). AT4G15610 (CASPL1D1) has actually been showed to express in multiple cell types (https://onlinelibrary.wiley.com/doi/10.1111/pce.13537).
+
+
+```{r}
+top_markers_10_celltype <- marker_list %>% 
+  filter(GeneID %in% top_markers_10)
+top_markers_10_celltype
+```
+
+Trichoblast and cortex labels are still mixed in cluster 10 subclusters.
+
+```{r}
+srt_sub <- subset(int_arab.transfer, subset = seurat_clusters == 10)
+
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.1, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+```
+
+```{r}
+srt_sub@meta.data %>% 
+  group_by(seurat_clusters, celltype.shahan) %>%
+  summarise(n = n()) %>%
+  ggplot(aes(x = seurat_clusters, y = n, fill = celltype.shahan)) +
+  geom_bar(stat = "identity") 
+```
+
+And according to the earlier alluvial plot, they cluster 10 is highly consistent across all clustering resolutions tested.
+
+In the later analysis, cluster 10 showed strong responsiveness to nitrate levels, so we checked identity in HN samples, where N responses are no longer present and will not contribute as a confounding factor for clustering.
+
+```{r}
+hn_wt <- subset(int_arab.transfer, subset = nitrate == "10mM" & genotype == "Col0")
+
+DefaultAssay(hn_wt) <- "SCT"
+hn_wt <- FindVariableFeatures(hn_wt, verbose = FALSE)
+hn_wt <- ScaleData(hn_wt, verbose = FALSE)
+hn_wt <- RunPCA(hn_wt, verbose = FALSE)
+hn_wt <- FindNeighbors(hn_wt, dims = 1:30, verbose = FALSE)
+hn_wt <- FindClusters(hn_wt, resolution = 0.4, verbose = FALSE)
+hn_wt <- RunUMAP(hn_wt, dims = 1:30, verbose = FALSE)
+
+# Mark original cluster 10 cells
+hn_wt@meta.data$orig_cluster_10 <- rownames(hn_wt@meta.data) %in% 
+  rownames(subset(int_arab.transfer, subset = seurat_clusters == 10)@meta.data)
+
+print("Distribution of original cluster 10 cells in HN WT re-clustering:")
+print(table(hn_wt@meta.data$seurat_clusters[hn_wt@meta.data$orig_cluster_10]))
+```
+
+cluster 10 clearly co-localises with other cortical cells in the HN WT samples, supporting it as a cluster of cortical cells potentially with high nitrate responses.
+
+```{r}
+
+# Visualize where cluster 10 cells go in HN WT re-clustering
+DimPlot(hn_wt, group.by = "seurat_clusters", label = TRUE, repel = TRUE) +
+  labs(title = "HN WT Re-clustering: All Cells") +
+  NoLegend()
+
+DimPlot(hn_wt, group.by = "celltype.shahan", label = TRUE, repel = TRUE) +
+  labs(title = "HN WT Re-clustering: All Cells") +
+  NoLegend()
+
+DimPlot(hn_wt, group.by = "celltype_v1.0", label = TRUE, repel = TRUE) +
+  labs(title = "HN WT Re-clustering: All Cells") +
+  NoLegend()
+
+DimPlot(hn_wt, group.by = "orig_cluster_10") +
+  labs(title = "HN WT Re-clustering: Original Cluster 10 Cells Highlighted")
+```
+
+In LN samples, cluster 10 cells are between cortex and atrichoblast cells on UMAP, with mix labels of cortex and trichoblast.
+
+```{r}
+ln_wt <- subset(int_arab.transfer, subset = nitrate == "1mM" & genotype == "Col0")
+DefaultAssay(ln_wt) <- "SCT"
+ln_wt <- FindVariableFeatures(ln_wt, verbose = FALSE)
+ln_wt <- ScaleData(ln_wt, verbose = FALSE)
+ln_wt <- RunPCA(ln_wt, verbose = FALSE)
+ln_wt <- FindNeighbors(ln_wt, dims = 1:30, verbose = FALSE)
+ln_wt <- FindClusters(ln_wt, resolution = 0.4, verbose = FALSE)
+ln_wt <- RunUMAP(ln_wt, dims = 1:30, verbose = FALSE)
+# Mark original cluster 10 cells
+ln_wt@meta.data$orig_cluster_10 <- rownames(ln_wt@meta.data) %in% rownames(subset(int_arab.transfer, subset = seurat_clusters == 10)@meta.data)
+
+print("Distribution of original cluster 10 cells in LN WT re-clustering:")
+print(table(ln_wt@meta.data$seurat_clusters[ln_wt@meta.data$orig_cluster_10]))
+
+
+# Visualize where cluster 10 cells go in LN WT re-clustering
+DimPlot(ln_wt, group.by = "seurat_clusters", label = TRUE, repel = TRUE) +
+  labs(title = "LN WT Re-clustering: All Cells") +
+  NoLegend()
+
+DimPlot(ln_wt, group.by = "celltype.shahan", label = TRUE, repel = TRUE) +
+  labs(title = "LN WT Re-clustering: All Cells") +
+  NoLegend()
+
+DimPlot(ln_wt, group.by = "celltype_v1.0", label = TRUE, repel = TRUE) +
+  labs(title = "LN WT Re-clustering: All Cells") +
+  NoLegend()
+
+DimPlot(ln_wt, group.by = "orig_cluster_10") +
+  labs(title = "LN WT Re-clustering: Original Cluster 10 Cells Highlighted")
+```
+
+Based on the evidence above, cluster 10 was annotated as cortex.
+
+```{r}
+Idents(int_arab.transfer) <- "celltype_v1.0"
+
+int_arab.transfer <- RenameIdents(int_arab.transfer,
+                         "10" = "Cortex"
+                         )
+int_arab.transfer@meta.data$celltype_v1.0 <- Idents(int_arab.transfer)
+(DimPlot(int_arab.transfer,label = T,label.box = T,repel = T) + NoLegend()) +
+  (DimPlot(int_arab.transfer, group.by = "seurat_clusters", label = T, label.box = T,repel = T) + NoLegend())
+```
+
+
+## 3. Marker gene validation
+
+```{r, fig.width=12,fig.height=6.3}
+Idents(int_arab.transfer) <- "celltype_v1.0"
+levels(int_arab.transfer) <- c("Meristematic", "Root Cap", "Atrichoblast","Trichoblast", 
+                               "Cortex", "Endodermis", "Pericycle", "PPP", "XPP",
+                               "Procambium", "Protophloem", "Metaphloem","Protoxylem", "Xylem")
+
+int_arab.transfer@meta.data$celltype_v1.0 <- factor(int_arab.transfer@meta.data$celltype_v1.0, 
+                                                    levels = levels(int_arab.transfer))
+
+DefaultAssay(int_arab.transfer) <- "RNA"
+
+#add delimiter to separate cell types
+celltype_delimiter <- c()
+for (i in unique(curated_markers$CellGroup)){
+  celltype_delimiter <- c(celltype_delimiter,
+                          0.5+ as.numeric(max(curated_markers$Number[curated_markers$CellGroup == i])))
+}
+
+DotPlot(object = int_arab.transfer,features = curated_markers$GeneID) +
+  scale_color_distiller(palette = 'RdYlBu') +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5,size=9),
+        legend.position = "top",
+        axis.title.x = element_blank(),
+        axis.title.y = element_blank()) +
+  scale_x_discrete(labels = curated_markers$GeneName) +
+  geom_vline(xintercept = celltype_delimiter, linetype = 3) +
+  geom_text(
+    data = curated_markers %>%
+      dplyr::group_by(CellGroup) %>%
+      dplyr::summarise(
+        midpoint = (min(Number) + max(Number)) / 2
+      ),
+    aes(x = midpoint, y = Inf, label = CellGroup)
+    ) +
+  coord_cartesian(clip = "off") 
+
+```
+
+Make a simplified version of annotation based on large cell types/stages.
+```{r}
+int_arab.transfer <- RenameIdents(int_arab.transfer,
+                         "XPP" = "Pericycle",
+                         "PPP" = "Pericycle",
+                         "Protophloem" = "Phloem",
+                         "Metaphloem" = "Phloem",
+                         "Protoxylem" = "Xylem"
+                         )
+
+int_arab.transfer@meta.data$celltype_v1.1 <- Idents(int_arab.transfer)
+levels(int_arab.transfer) <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast",
+                                               "Cortex", "Endodermis", "Pericycle", 
+                                               "Procambium",  "Phloem", "Xylem")
+
+int_arab.transfer@meta.data$celltype_v1.1 <- factor(int_arab.transfer@meta.data$celltype_v1.1, 
+                                                    levels = levels(int_arab.transfer))
+
+```
+
+```{r, fig.width=12,fig.height=6.3}
+DotPlot(object = int_arab.transfer,features = curated_markers$GeneID) +
+  scale_color_distiller(palette = 'RdYlBu') +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5,size=9),
+        legend.position = "top",
+        axis.title.x = element_blank(),
+        axis.title.y = element_blank()) +
+  scale_x_discrete(labels = curated_markers$GeneName) +
+  geom_vline(xintercept = celltype_delimiter, linetype = 3) +
+  geom_text(
+    data = curated_markers %>%
+      dplyr::group_by(CellGroup) %>%
+      dplyr::summarise(
+        midpoint = (min(Number) + max(Number)) / 2
+      ),
+    aes(x = midpoint, y = Inf, label = CellGroup)
+    ) +
+  coord_cartesian(clip = "off") 
+```
+
+
+```{r, fig.width=7.2, fig.height=4.5}
+(DimPlot(int_arab.transfer,label = T,label.box = T,repel = T) + NoLegend()) +
+  (DimPlot(int_arab.transfer, group.by = "seurat_clusters", label = T, label.box = T,repel = T) + NoLegend())
+```
+
+Save the annotation
+
+```{r}
+if (saverds == TRUE) saveRDS(int_arab.transfer, file = paste0("../../results/arab_annotated_2.2.rds"))
+```
+
+
+```{r}
+int_arab.transfer <- SetupReductionsNtoKdimensions(int_arab.transfer, nPCs = 30)
+
+plot3D.umap(int_arab.transfer, category = "celltype_v1.1")
+```
+
+## 4. Cell type populations
+
+celltype_v1.1 annotations are used for this analysis.
+
+### Cell type Distribution
+
+```{r}
+anno_version <- "celltype_v1.1"
+#make a pie chart of cell type distribution
+cellgroup_dist <- int_arab.transfer@meta.data %>% 
+  group_by(.data[[anno_version]]) %>%
+  summarise(n = n()) 
+
+pie(cellgroup_dist$n, labels = cellgroup_dist[[anno_version]], main = "Cell type distribution in all samples")
+
+```
+
+All samples
+```{r, fig.height=4.5, fig.width=7}
+cellgroup_dist <- int_arab.transfer@meta.data %>% 
+  group_by(.data[[anno_version]]) %>%
+  summarise(n = n(), .groups = "drop") 
+
+#bar plot
+p1 <- cellgroup_dist %>% 
+  dplyr::mutate(prop = n/sum(n)*100) %>%
+  ggplot(aes(x = .data[[anno_version]], y = prop)) +
+  geom_bar(stat = "identity", color = "red", fill = "white") +
+  ylab("Percentage") +
+  xlab("Cell Types") +
+  theme(legend.position = "top") +
+  coord_flip() +
+  ggtitle("Cell type distributions")
+
+cellgroup_dist <- int_arab.transfer@meta.data %>% 
+  group_by(.data[[anno_version]], nitrate) %>%
+  summarise(n = n(), .groups = "drop") 
+
+p2 <- cellgroup_dist %>% 
+  group_by(nitrate) %>% 
+  dplyr::mutate(prop = n/sum(n)*100) %>%
+  ggplot(aes(x = .data[[anno_version]], y = prop, fill = nitrate)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  ylab("Percentage") +
+  xlab("Cell Types") +
+  theme(legend.position = "top") +
+  coord_flip() +
+  ggtitle("Cell type distributions")
+
+p1 + p2
+```
+
+Col-0
+```{r, fig.height=4.5, fig.width=7}
+cellgroup_dist <- int_arab.transfer@meta.data %>% 
+  dplyr::filter(genotype == "Col0") %>%
+  group_by(.data[[anno_version]]) %>%
+  summarise(n = n(), .groups = "drop") 
+
+#bar plot
+p1 <- cellgroup_dist %>% 
+  dplyr::mutate(prop = n/sum(n)*100) %>%
+  ggplot(aes(x = .data[[anno_version]], y = prop)) +
+  geom_bar(stat = "identity", color = "red", fill = "white") +
+  ylab("Percentage") +
+  xlab("Cell Types") +
+  theme(legend.position = "top") +
+  coord_flip() +
+  ggtitle("Cell type distributions")
+
+cellgroup_dist <- int_arab.transfer@meta.data %>% 
+  dplyr::filter(genotype == "Col0") %>%
+  group_by(.data[[anno_version]], nitrate) %>%
+  summarise(n = n(), .groups = "drop") 
+
+p2 <- cellgroup_dist %>% 
+  group_by(nitrate) %>% 
+  dplyr::mutate(prop = n/sum(n)*100) %>%
+  ggplot(aes(x = .data[[anno_version]], y = prop, fill = nitrate)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  ylab("Percentage") +
+  xlab("Cell Types") +
+  theme(legend.position = "top") +
+  coord_flip() +
+  ggtitle("Cell type distributions")
+
+p1 + p2
+```
+
+anac032
+```{r, fig.height=4.5, fig.width=7}
+cellgroup_dist <- int_arab.transfer@meta.data %>% 
+  dplyr::filter(genotype == "anac032") %>%
+  group_by(.data[[anno_version]]) %>%
+  summarise(n = n(), .groups = "drop") 
+
+#bar plot
+p1 <- cellgroup_dist %>% 
+  dplyr::mutate(prop = n/sum(n)*100) %>%
+  ggplot(aes(x = .data[[anno_version]], y = prop)) +
+  geom_bar(stat = "identity", color = "red", fill = "white") +
+  ylab("Percentage") +
+  xlab("Cell Types") +
+  theme(legend.position = "top") +
+  coord_flip() +
+  ggtitle("Cell type distributions")
+
+cellgroup_dist <- int_arab.transfer@meta.data %>% 
+  dplyr::filter(genotype == "anac032") %>%
+  group_by(.data[[anno_version]], nitrate) %>%
+  summarise(n = n(), .groups = "drop") 
+
+p2 <- cellgroup_dist %>% 
+  group_by(nitrate) %>% 
+  dplyr::mutate(prop = n/sum(n)*100) %>%
+  ggplot(aes(x = .data[[anno_version]], y = prop, fill = nitrate)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  ylab("Percentage") +
+  xlab("Cell Types") +
+  theme(legend.position = "top") +
+  coord_flip() +
+  ggtitle("Cell type distributions")
+
+p1 + p2
+```
+
+nlp7
+```{r, fig.height=4.5, fig.width=7}
+cellgroup_dist <- int_arab.transfer@meta.data %>% 
+  dplyr::filter(genotype == "nlp7") %>%
+  group_by(.data[[anno_version]]) %>%
+  summarise(n = n(), .groups = "drop") 
+
+#bar plot
+p1 <- cellgroup_dist %>% 
+  dplyr::mutate(prop = n/sum(n)*100) %>%
+  ggplot(aes(x = .data[[anno_version]], y = prop)) +
+  geom_bar(stat = "identity", color = "red", fill = "white") +
+  ylab("Percentage") +
+  xlab("Cell Types") +
+  theme(legend.position = "top") +
+  coord_flip() +
+  ggtitle("Cell type distributions")
+
+cellgroup_dist <- int_arab.transfer@meta.data %>% 
+  dplyr::filter(genotype == "nlp7") %>%
+  group_by(.data[[anno_version]], nitrate) %>%
+  summarise(n = n(), .groups = "drop") 
+
+p2 <- cellgroup_dist %>% 
+  group_by(nitrate) %>% 
+  dplyr::mutate(prop = n/sum(n)*100) %>%
+  ggplot(aes(x = .data[[anno_version]], y = prop, fill = nitrate)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  ylab("Percentage") +
+  xlab("Cell Types") +
+  theme(legend.position = "top") +
+  coord_flip() +
+  ggtitle("Cell type distributions")
+
+p1 + p2
+```
+
+### Sample distribution in each cluster and cell type
+
+Distribution of samples in each cluster and cell type. 
+```{r, fig.height=5, fig.width=8.2}
+coul <- brewer.pal(12, "Set3")
+coul <- colorRampPalette(coul)(length(unique(int_arab.transfer$sample)))
+
+sample_dist <- int_arab.transfer@meta.data %>%
+    group_by(seurat_clusters, sample) %>%
+    summarise(n = n()) %>%
+    ungroup() %>%
+    mutate(prop = n/sum(n)) %>%
+    arrange(seurat_clusters, desc(prop))
+
+p1 <- ggplot(sample_dist, aes(x = seurat_clusters, y = prop, fill = sample)) + 
+  geom_bar(stat = "identity",position = "fill") + 
+  labs(x = "Clusters", y = "Proportion", fill = "Sample") +
+  scale_fill_manual(values = coul) + 
+  theme(axis.text.x = element_text(angle = 45,hjust = 1)) + 
+  ggtitle("Sample distribution in clusters")
+
+sample_dist <- int_arab.transfer@meta.data %>%
+    group_by(.data[[anno_version]], sample) %>%
+    summarise(n = n()) %>%
+    ungroup() %>%
+    mutate(prop = n/sum(n)) %>%
+    arrange(.data[[anno_version]], desc(prop))
+
+p2 <- ggplot(sample_dist, aes(x = .data[[anno_version]], y = prop, fill = sample)) + 
+  geom_bar(stat = "identity",position = "fill") + 
+  labs(x = "Cell Types", y = "Proportion", fill = "Sample") +
+  theme(axis.text.x = element_text(angle = 45,hjust = 1)) + 
+  scale_fill_manual(values = coul) + 
+  ggtitle("Sample distribution in cell types")
+
+p1 + p2 + plot_layout(guides = "collect")
+```
+
+Distribution of nitrate treatment in each cluster/cell type
+
+```{r, fig.height=4, fig.width=8.2}
+sample_dist <- int_arab.transfer@meta.data %>%
+    group_by(seurat_clusters, nitrate) %>%
+    summarise(n = n()) %>%
+    ungroup() %>%
+    mutate(prop = n/sum(n)) %>%
+    arrange(seurat_clusters, desc(prop))
+
+p1 <- ggplot(sample_dist, aes(x = seurat_clusters, y = prop, fill = nitrate)) + 
+  geom_bar(stat = "identity",position = "fill") + 
+  labs(x = "Cluster", y = "Proportion of Nitrate Treatment",
+    fill = "nitrate")+ 
+  theme(axis.text.x = element_text(angle = 45,hjust = 1)) + 
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "red") +
+    ggtitle("Nitrate distribution in clusters")
+
+sample_dist <- int_arab.transfer@meta.data %>%
+    group_by(.data[[anno_version]], nitrate) %>%
+    summarise(n = n()) %>%
+    ungroup() %>%
+    mutate(prop = n/sum(n)) %>%
+    arrange(.data[[anno_version]], desc(prop))
+
+p2 <- ggplot(sample_dist, aes(x = .data[[anno_version]], y = prop, fill = nitrate)) + 
+  geom_bar(stat = "identity",position = "fill") + 
+  labs(x = "Cell Type", y = "Proportion of Nitrate Treatment",
+    fill = "nitrate")+ 
+  theme(axis.text.x = element_text(angle = 45,hjust = 1)) + 
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "red") +
+    ggtitle("Nitrate distribution in cell types")
+
+p1+p2+ plot_layout(guides = "collect")
+```
+
+```{r}
+stats <- list()
+
+for (i in unique(int_arab.transfer@meta.data$genotype)) {
+    print(i)
+    stats[[i]] <- int_arab.transfer@meta.data %>%
+        filter(genotype == i) %>%
+        group_by(.data[[anno_version]], nitrate) %>%
+        summarise(n = n(), .groups = "drop") %>%
+        pivot_wider(names_from = "nitrate", values_from = "n") %>%
+        mutate(Per_1mM = `1mM`/sum(`1mM`), Per_10mM = `10mM`/sum(`10mM`), Ratio_1mM = Per_1mM/(Per_1mM +
+            Per_10mM), Ratio_10mM = Per_10mM/(Per_1mM + Per_10mM)) 
+
+    print(stats[[i]])
+}
+```
+
+```{r, fig.width=6.5, fig.height=6}
+p_list <- list()
+for (i in c("Col0", "anac032", "nlp7")) {
+    df <- stats[[i]]
+    df <- df %>%
+        dplyr::select(.data[[anno_version]], Ratio_1mM, Ratio_10mM) %>%
+        dplyr::rename(`1mM` = Ratio_1mM, `10mM` = Ratio_10mM) %>%
+        pivot_longer(cols = -.data[[anno_version]], names_to = "Nitrate", values_to = "Percentage") %>%
+        mutate(Nitrate = factor(Nitrate, levels = c("1mM", "10mM")))
+
+    p <- df %>%
+      ggplot(aes(x = .data[[anno_version]], y = Percentage, fill = Nitrate)) + 
+      geom_bar(stat = "identity",position = "stack") +
+      ylab("Ratio") + 
+      xlab("Cell Types") +
+      geom_hline(yintercept = 0.5, linetype = "dotted", col = "red") + 
+      coord_flip() + 
+        ggtitle(i)
+
+    p_list[[i]] <- p
+}
+wrap_plots(p_list, ncol = 2) + guide_area() + plot_layout(guides = "collect")
+```
+
+
+## Save and session info
+
+```{r}
+sessionInfo()
+```
+

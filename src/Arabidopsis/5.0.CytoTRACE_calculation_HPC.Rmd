@@ -1,0 +1,245 @@
+---
+title: "5.0 Cytotrace calculation"
+author: "ZD"
+date: "`r format(Sys.time(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE)
+```
+
+Aim:
+
+Run [Cytotrace](https://cytotrace.stanford.edu) to calculate developmental scores.
+
+Input:
+
+- Filtered, integrated, doublet-removed seurat objects:
+  - `arab_annotated_2.2.rds`
+
+## 0. Load libraries
+
+```{r}
+suppressMessages({
+  library(Seurat)
+  library(knitr)
+  library(patchwork)
+  library(CytoTRACE)
+  library(tidyverse)
+})
+
+theme_set(theme_classic())
+
+# Set parameters
+saverds <- TRUE
+anno_version <- "celltype_v1.1"
+results_dir <- "../../results/"
+
+# Define sample and cell type orders
+samples_order <- c("anac032_1mM_1", "anac032_1mM_2", "anac032_10mM_1", "anac032_10mM_2", "Col0_1mM_1", "Col0_1mM_2", "Col0_10mM_1", "Col0_10mM_2", "nlp7_1mM_2", "nlp7_10mM_1", "nlp7_10mM_2")
+celltype_levels <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Cortex", "Endodermis", "Pericycle", "Procambium", "Phloem", "Xylem")
+
+int_arab <- readRDS(file = paste0(results_dir, "arab_annotated_2.2.rds"))
+Idents(int_arab) <- anno_version
+levels(int_arab) <- celltype_levels
+DefaultAssay(int_arab) <- "RNA"
+```
+
+## 1. Split by genotype and run CytoTRACE separately
+
+```{r}
+# Get unique genotypes
+genotypes <- unique(int_arab$genotype)
+print(paste("Genotypes found:", paste(genotypes, collapse = ", ")))
+
+# Initialize list to store results
+cytotrace_results_list <- list()
+cytotrace_scores_combined <- c()
+
+# Process each genotype separately
+for (geno in genotypes) {
+  cat("\n=== Processing genotype:", geno, "===\n")
+  
+  # Subset Seurat object by genotype
+  subset_obj <- subset(int_arab, subset = genotype == geno)
+  cat("Cells in", geno, ":", ncol(subset_obj), "\n")
+  
+  # Extract matrix for CytoTRACE
+  srt_matrix <- LayerData(subset_obj, assay = "RNA", layer = "data") %>% 
+    as.matrix()
+  
+  # Data validation and cleaning
+  srt_matrix <- srt_matrix[!is.na(rowSums(srt_matrix)), ]
+  srt_matrix <- srt_matrix[, !is.na(colSums(srt_matrix))]
+  srt_matrix[is.infinite(srt_matrix)] <- 0
+  
+  # Basic filtering
+  min_cells <- 5  # Reduce threshold for smaller subsets
+  min_genes <- 200
+  gene_counts <- rowSums(srt_matrix > 0)
+  cell_counts <- colSums(srt_matrix > 0)
+  srt_matrix <- srt_matrix[gene_counts >= min_cells, cell_counts >= min_genes]
+  
+  cat("Matrix dimensions after filtering:", nrow(srt_matrix), "x", ncol(srt_matrix), "\n")
+  
+  # Run CytoTRACE
+  tryCatch({
+    results <- CytoTRACE(srt_matrix, enableFast = TRUE, ncores = 8)
+    cytotrace_results_list[[geno]] <- results
+    
+    # Extract scores and store with cell names
+    scores <- results$CytoTRACE
+    cytotrace_scores_combined <- c(cytotrace_scores_combined, scores)
+    
+    cat("CytoTRACE completed for", geno, "\n")
+    
+  }, error = function(e) {
+    cat("Error with genotype", geno, ":", e$message, "\n")
+    cytotrace_results_list[[geno]] <- NULL
+  })
+  
+  # Clean up memory
+  rm(subset_obj, srt_matrix)
+  gc()
+}
+```
+
+## 2. Add scores to metadata
+
+```{r}
+# Match scores to original object cell order
+all_cell_names <- colnames(int_arab)
+cytotrace_scores_ordered <- cytotrace_scores_combined[match(all_cell_names, names(cytotrace_scores_combined))]
+
+# Check how many cells got scores
+cells_with_scores <- sum(!is.na(cytotrace_scores_ordered))
+total_cells <- length(all_cell_names)
+cat("Cells with CytoTRACE scores:", cells_with_scores, "/", total_cells, 
+    "(", round(cells_with_scores/total_cells*100, 1), "%)\n")
+
+# Add to metadata
+int_arab <- AddMetaData(int_arab, 
+                                cytotrace_scores_ordered, 
+                                col.name = "cytotrace")
+
+int_arab@meta.data <- int_arab@meta.data %>%
+  mutate(
+    time.anno.Li.short = case_when(
+      time.anno.Li == "Distal Lateral Root Cap" ~ "Distal LRC",
+      time.anno.Li == "Proximal Lateral Root Cap" ~ "Proximal LRC",
+      time.anno.Li == "Proliferation Domain" ~ "Proliferation",
+      time.anno.Li == "Transition Domain" ~ "Transition",
+      TRUE ~ as.character(time.anno.Li)
+    ),
+    time.anno.Li.short = factor(
+      time.anno.Li.short,
+      levels = c(
+        "Proliferation",
+        "Transition",
+        "Elongation",
+        "Maturation",
+        "Proximal LRC",
+        "Distal LRC",
+        "Proximal Columella",
+        "Distal Columella"
+      )
+    )
+  )
+
+if (saverds) {
+  saveRDS(int_arab, paste0(results_dir, "arab_cytotrace_5.0.rds"))
+}
+```
+
+## 3. Correlation with developmental annotations and markers
+
+```{r, fig.height=3.5, fig.width=4}
+# Overall visualization
+FeaturePlot(int_arab, "cytotrace", pt.size = 0.5) + 
+  ggtitle("CytoTRACE Scores (All samples)")
+
+# By genotype
+VlnPlot(int_arab, "cytotrace", group.by = "genotype",
+  pt.size = 0.01, alpha = 0.01
+) +
+  ggtitle("CytoTRACE by Genotype")
+
+# By Dev stages
+VlnPlot(int_arab, "cytotrace", group.by = "time.anno.Li.short",
+  pt.size = 0.01, alpha = 0.01
+) +
+  NoLegend() +
+  ggtitle("CytoTRACE by Dev. Stages")
+
+# By cell type
+Idents(int_arab) <- anno_version
+VlnPlot(int_arab, "cytotrace", 
+        pt.size = 0.01, alpha = 0.01) + 
+  NoLegend() + 
+  ggtitle("CytoTRACE by Cell Type")
+
+```
+
+
+```{r, fig.height=4, fig.width=7.2}
+dev <- readxl::read_excel("../../references/Markers_Curated.xlsx", sheet = "Development")
+
+plot_data <- FetchData(int_arab, vars = c("cytotrace", dev$GeneID), layer = "data", assay = "RNA") %>%
+    pivot_longer(cols = all_of(dev$GeneID), names_to = "gene", values_to = "expression") %>%
+    mutate(bin = ntile(cytotrace, 20)) %>%
+    group_by(bin, gene) %>%
+    summarise(cytotrace = mean(cytotrace), mean_expr = mean(expression, na.rm = TRUE),
+        sd_expr = sd(expression, na.rm = TRUE), n = n(), se_expr = sd_expr/sqrt(n),
+        .groups = "drop") %>%
+    left_join(dev %>%
+        select(GeneID, GeneName), by = c(gene = "GeneID")) %>%
+    mutate(gene = ifelse(!is.na(GeneName), GeneName, gene))
+
+# --- Plot mean ± SE ---
+ggplot(plot_data, aes(x = cytotrace, y = mean_expr, color = gene)) + 
+  geom_line(size = 1) +
+  geom_ribbon(aes(ymin = mean_expr - se_expr, ymax = mean_expr + se_expr, fill = gene),
+        alpha = 0.2, color = NA) + 
+  facet_wrap(~gene, scales = "free_y") + 
+  labs(x = "CytoTRACE score (binned)", y = "Avg expression ± SE") + 
+  theme(legend.position = "none")
+```
+
+## 4. Visualisation of CytoTRACE score distribution
+
+```{r, fig.height=7, fig.width=9}
+p1 <- FeaturePlot(int_arab, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5)
+p2 <- DimPlot(int_arab, group.by = "time.anno.Li.short", label = FALSE, alpha = 0.5)
+p3 <- DimPlot(int_arab, label = TRUE, repel = TRUE, label.box = TRUE, alpha = 0.5) + NoLegend()
+p4 <- DimPlot(int_arab, group.by = "seurat_clusters", label = TRUE, repel = TRUE, label.box = TRUE, alpha = 0.5) + NoLegend()
+p1 + p2 + p3 + p4 + plot_layout(ncol = 2)
+```
+
+Individual genotypes:
+```{r}
+FeaturePlot(subset(int_arab, subset = genotype == "Col0"), "cytotrace", pt.size = 0.5) + ggtitle("Col0")
+
+FeaturePlot(subset(int_arab, subset = genotype == "anac032"), "cytotrace", pt.size = 0.5) + ggtitle("anac032")
+
+FeaturePlot(subset(int_arab, subset = genotype == "nlp7"), "cytotrace", pt.size = 0.5) + ggtitle("nlp7")
+```
+
+## sessionInfo
+
+```{r}
+sessionInfo()
+```
+

@@ -1,0 +1,780 @@
+---
+title: '4. Comparison between bulk and sc RNAseq'
+author: "ZD"
+date: "`r format(Sys.time(), '%Y-%m-%d')`"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE)
+```
+
+
+Aim:
+
+- Compare nitrate responses between bulk and scRNAseq datasets in Arabidopsis root cells.
+
+Input:  
+
+- Filtered, integrated, doublet-removed seurat objects:
+  - `arab_annotated_2.2.rds`
+- Bulk RNAseq data.  
+
+## 0. Load
+
+```{r, message=FALSE}
+suppressMessages({
+  library(patchwork)
+  library(DESeq2)
+  library(org.At.tair.db)
+  library(knitr)
+  library(Seurat)
+  library(pheatmap)
+  library(UpSetR)
+  library(eulerr)
+  library(gridExtra)
+  library(grid)
+  library(clusterProfiler)
+  library(tidyverse)  
+})
+theme_set(theme_classic())
+source('../Functions.R')
+
+# Set parameters
+saverds <- FALSE
+alpha <- 0.05
+padj_cutoff <- 0.05
+log2fc_cutoff <- 1
+venn_cols <- c("#ea7d90", "#bae3f4","#fabf01", "#82c785")
+anno_version <- "celltype_v1.1"
+results_dir <- "../../results/"
+smallestGroupSize <- 3
+
+# Define sample and cell type orders
+samples_order <- c("anac032_1mM_1", "anac032_1mM_2", "anac032_10mM_1", "anac032_10mM_2", "Col0_1mM_1", "Col0_1mM_2", "Col0_10mM_1", "Col0_10mM_2", "nlp7_1mM_2", "nlp7_10mM_1", "nlp7_10mM_2")
+
+# Load gene lists
+protoplast <- readxl::read_excel("../../references/Markers.xlsx", sheet = "Protoplast_denyer2019S1") %>%
+  dplyr::filter(q_value < 0.05 & abs(Log2FC) > 2) %>%
+  pull(GeneID)
+```
+
+## 1. Pseudobulk of scRNAseq data
+
+### Prepare pseudobulk
+```{r}
+int_arab <- readRDS(file = paste0(results_dir,"arab_annotated_2.2.rds")) 
+
+pseudo_arab <- AggregateExpression(int_arab, assays = "RNA", return.seurat = T, group.by = "sample")
+
+pseudo_arab@meta.data <- pseudo_arab@meta.data %>% 
+  separate(col = sample, into = c("genotype", "nitrate", "rep"), sep = "-", remove = FALSE) %>%
+  mutate(nitrate = factor(nitrate, levels = c("1mM","10mM"))) 
+
+Idents(pseudo_arab) <- "sample"
+```
+
+```{r}
+pseudo_arab@meta.data
+```
+
+```{r}
+head(GetAssayData(pseudo_arab))
+```
+
+### DESeq
+```{r}
+x <- LayerData(pseudo_arab, assay = "RNA", layer = "counts")
+
+metadata_sc <- data.frame(row.names = colnames(x)) %>% 
+  rownames_to_column("sample") %>%
+  separate(col = sample, into = c("genotype", "nitrate", "rep"), sep = "-", remove = FALSE) %>% 
+  mutate(nitrate = factor(nitrate, levels = c("1mM","10mM")),
+         group = paste0(genotype,".",nitrate))
+
+dds_sc <- DESeqDataSetFromMatrix(x, colData = metadata_sc, design = ~ group) 
+dds_sc <- DESeq(dds_sc)
+```
+
+```{r}
+raw_counts <- colSums(counts(dds_sc))
+
+## Check the size factors
+size_factors <- sizeFactors(dds_sc)
+
+## Total number of counts per sample after normalisation
+counts_after_norm <- colSums(counts(dds_sc, normalized = TRUE))
+
+df <- data.frame(raw_counts, size_factors, counts_after_norm)
+
+df
+```
+```{r}
+resultsNames(dds_sc)
+```
+
+
+```{r}
+plotDispEsts(dds_sc)
+```
+
+```{r}
+## Boxplot comparing distribution of counts before and after normalisation.
+par(mfrow = c(1, 2), las = 2)
+boxplot(log2(counts(dds_sc) + 1), main = "read counts", ylab = "log2(read counts)")
+
+boxplot(log2(counts(dds_sc, normalized = TRUE) + 1), main = "DEseq normalized counts",
+    ylab = "log2(read counts)")
+par(mfrow = c(1, 1), las = 0)
+
+```
+
+```{r}
+#see distribution of normalised gene expression
+hist(log2(counts(dds_sc, normalized = TRUE) + 1), breaks = 100)
+```
+
+remove lowly expressed genes
+```{r}
+length(colnames(dds_sc))
+keep <- rowSums(counts(dds_sc) >= 10) >= smallestGroupSize
+dds_sc <- dds_sc[keep,]
+hist(log2(counts(dds_sc, normalized = TRUE) + 1), breaks = 100)
+```
+
+Then we get lfc by applying nitrate levels as contrast for each sample.
+
+```{r}
+res_list <- list()
+
+for (j in unique(dds_sc$genotype)) {
+  print(paste0("Processing ", j))
+  ln <- paste0(j,".1mM")
+  hn <- paste0(j,".10mM")
+  
+  dds <- dds_sc[,dds_sc$genotype==j]
+  
+  
+  res <- results(dds_sc, contrast = c("group",hn,ln),alpha = alpha)
+  res$symbol <- mapIds(org.At.tair.db,
+                 keys=rownames(res),
+                 column="SYMBOL",
+                 keytype="TAIR",
+                 multiVals="first")
+  res$GeneName <- mapIds(org.At.tair.db,
+                   keys=rownames(res),
+                   column="GENENAME",
+                   keytype="TAIR",
+                   multiVals="first")
+  res <- res[order(res$log2FoldChange,decreasing = TRUE),]
+  res_list[[j]] <- res %>% 
+    as.data.frame() %>% 
+    rownames_to_column("GeneID")
+
+}
+```
+
+
+## 2. Processing of Bulk RNAseq
+
+Generate gene-level count matrices by importing the `Salmon` quantification data using `tximport`.
+
+Note that bulk RNAseq data have length bias to the counts, whereas reads from scRNAseq do not (as only 3' ends were sequenced) and have different lengths than those from bulk RNAseq. So in order to put two datasets in the same matrix, we used length corrected counts of bulk RNAseq and normalised counts of scRNAseq to create the `DESeqDataSet` objects.
+
+Here, I used `lengthScaledTPM` option in `tximport` to correct for length bias for bulk RNAseq data, see [tximport vignette](https://www.bioconductor.org/packages//release/bioc/vignettes/tximport/inst/doc/tximport.html#Import_transcript-level_estimates).
+
+```{r, eval=FALSE}
+#Only have to do once
+sampleinfo <- read_csv('../../data/ArabBulkQuants/samplesheet.csv')
+sampleinfo$nitrate <- factor(sampleinfo$nitrate, levels = c("1mM","10mM"))
+files <- paste0("../../data/ArabBulkQuants/",sampleinfo$SampleName,'_quant/quant.sf') %>% 
+  set_names(sampleinfo$SampleName)
+tx2gene <- read_tsv('../../data/ArabBulkQuants/tx2gene.sf')
+bulk_txi <- tximport(files, type = "salmon", tx2gene = tx2gene, countsFromAbundance = "lengthScaledTPM")
+
+saveRDS(bulk_txi,"../../results/Arab_txi_lengthScaledTPM.rds")
+```
+
+
+```{r}
+if (!exists("bulk_txi")) bulk_txi <- readRDS("../../results/Arab_txi_lengthScaledTPM.rds")
+colnames(bulk_txi$counts)
+```
+
+
+```{r}
+colnames(bulk_txi$counts) <- c("Col0-1mM-1-bulk", "Col0-1mM-2-bulk", "Col0-10mM-1-bulk", "Col0-10mM-2-bulk")
+colnames(bulk_txi$counts)
+```
+
+
+```{r}
+metadata_bulk <- data.frame(row.names = colnames(bulk_txi$counts)) %>% 
+  rownames_to_column("sample") %>%
+  separate(col = sample, into = c("genotype", "nitrate", "rep", "type"), sep = "-", remove = FALSE) %>% 
+  mutate(nitrate = factor(nitrate, levels = c("1mM","10mM")))
+
+dds_bulk <- DESeqDataSetFromTximport(bulk_txi, metadata_bulk, ~ nitrate)
+
+dds_bulk <- DESeq(dds_bulk)
+```
+
+```{r DisEsts_bulk}
+plotDispEsts(dds_bulk) 
+```
+
+
+```{r DisCounts_bulk}
+## Boxplot comparing distribution of counts before and after normalisation.
+par(mfrow=c(1,2), las = 2)
+p1 <- boxplot(log2(counts(dds_bulk)+1),
+        main = "read counts",
+        ylab= "log2(read counts)") 
+
+p2 <- boxplot(log2(counts(dds_bulk, normalized=TRUE)+1),
+        main = "DEseq normalized counts",
+        ylab = "log2(read counts)") 
+
+par(mfrow = c(1, 1), las = 0)
+```
+
+```{r}
+#see distribution of normalised gene expression
+hist(log2(counts(dds_bulk, normalized = TRUE) + 1), breaks = 100)
+```
+
+remove lowly expressed genes
+```{r}
+length(colnames(dds_bulk))
+keep <- rowSums(counts(dds_bulk) >= 10) >= smallestGroupSize
+dds_bulk <- dds_bulk[keep,]
+hist(log2(counts(dds_bulk, normalized = TRUE) + 1), breaks = 100)
+```
+
+```{r}
+res_bulk <- results(dds_bulk, contrast = c("nitrate","10mM","1mM"),alpha = alpha)
+res_bulk$symbol <- mapIds(org.At.tair.db,
+               keys=rownames(res_bulk),
+               column="SYMBOL",
+               keytype="TAIR",
+               multiVals="first")
+res_bulk$GeneName <- mapIds(org.At.tair.db,
+                 keys=rownames(res_bulk),
+                 column="GENENAME",
+                 keytype="TAIR",
+                 multiVals="first")
+res_bulk <- res_bulk[order(res_bulk$log2FoldChange,decreasing = TRUE),]
+
+res_list[["Col0_Bulk"]] <- res_bulk %>%
+  as.data.frame() %>%
+  rownames_to_column("GeneID")
+
+writexl::write_xlsx(res_list, paste0("../../results/sc-bulk_de_arab_filtered.xlsx"))
+```
+
+## 3. Comparison
+
+### 3.1 PCA
+
+To perform a high-level comparison of pseuodbulk and bulk samples using PCA, we merged sc and bulk RNAseq matrices and process them together in a DESeq object.
+
+```{r}
+x <- LayerData(pseudo_arab, assay = "RNA", layer = "counts")
+colnames(x) <- paste0(colnames(x), "-sc") #append "sc" to sc sample names
+
+metadata_sc <- data.frame(row.names = colnames(x)) %>% 
+  rownames_to_column("sample") %>%
+  separate(col = sample, into = c("genotype", "nitrate", "rep", "type"), sep = "-", remove = FALSE) %>% 
+  mutate(nitrate = factor(nitrate, levels = c("1mM","10mM")))
+
+y <- as.matrix(bulk_txi$counts)
+
+```
+
+
+```{r}
+combined_matrix <- merge(x,y,by =0, all= TRUE) %>% 
+  replace(is.na(.), 0) %>% 
+  mutate_if(is.numeric,round) %>% 
+  column_to_rownames(var = "Row.names")
+
+metadata_combined <- data.frame(row.names = colnames(combined_matrix)) %>% 
+  rownames_to_column("sample") %>%
+  separate(col = sample, into = c("genotype", "nitrate", "rep","type"), sep = "-", remove = FALSE) %>% 
+  mutate(nitrate = factor(nitrate, levels = c("1mM","10mM")),
+         type = factor(type, levels = c("sc","bulk")))
+```
+```{r}
+head(combined_matrix)
+head(metadata_combined)
+```
+
+```{r}
+dds_combined <- DESeqDataSetFromMatrix(combined_matrix, 
+                              colData = metadata_combined, 
+                              design = ~ genotype + type + nitrate)
+dds_combined <- DESeq(dds_combined)
+```
+```{r}
+#see distribution of normalised gene expression
+hist(log2(counts(dds_combined, normalized = TRUE) + 1), breaks = 100)
+```
+
+remove lowly expressed genes
+```{r}
+length(colnames(dds_combined))
+keep <- rowSums(counts(dds_combined) >= 10) >= smallestGroupSize
+dds_combined <- dds_combined[keep,]
+hist(log2(counts(dds_combined, normalized = TRUE) + 1), breaks = 100)
+```
+Comparing sample variations between sc and bulk data
+```{r, fig.width= 5, fig.height= 3}
+rld <- rlog(dds_combined, blind = TRUE)
+pcaData <- plotPCA(rld, intgroup=c("nitrate","type","genotype"), returnData = TRUE)
+
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+
+pcaData %>%
+  ggplot(aes(x = PC1, y = PC2, color = type, shape = nitrate)) +
+  geom_point(size = 3) +
+  xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ylab(paste0("PC2: ", percentVar[2], "% variance")) +
+  ggtitle("PCA of bulk and sc data") 
+
+```
+
+```{r, fig.width= 5, fig.height= 3}
+pcaData %>%
+  ggplot(aes(x = PC1, y = PC2, fill = type, shape = nitrate, color = genotype)) +
+  geom_point(size = 5) +
+  xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ylab(paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_fill_manual(values = c("#F8766D","#00BFC4")) +
+  scale_shape_manual(values = c(21,24)) +
+  scale_color_manual(values = c("#D55E00", "black", "#0072B2"))+
+  # scale_color_manual(values = c("black","gray40","gray80")) +
+  # ggtitle("PCA of bulk and sc data") +
+  guides(color=guide_legend(override.aes=list(shape=21)),
+         fill=guide_legend(override.aes=list(shape=21,fill=c("#F8766D","#00BFC4"),color="black")))
+
+ggsave("figS4a.svg", width = 5, height = 3, bg = "transparent")
+
+```
+
+
+### 3.2 Up and Down DEGs in each sample
+
+Using the fold changes calculated by DESeq on sc and bulk separately.
+
+```{r, Volcano_arab_onesc_filtered, fig.width= 7, fig.height= 7.5}
+v_plot_list <- list()
+
+de_df <- data.frame(sample = names(res_list),Up = NA, Down = NA, NotSig = NA)
+
+for (i in 1:length(res_list)) {
+  res <- as.data.frame(res_list[[i]])
+  sample <- names(res_list[i])
+  
+  print(paste0("Processing ", sample))
+  res_thres <- res[!is.na(res$padj), ] %>% 
+    as.data.frame() %>% 
+    mutate(threshold = ifelse(padj > padj_cutoff | abs(log2FoldChange) < log2fc_cutoff, "Not Sig",
+                        ifelse(log2FoldChange >= log2fc_cutoff, 'Up', 'Down')))
+  
+    de_df[de_df$sample == sample, "Up"] <- sum(res_thres$threshold == "Up")
+    de_df[de_df$sample == sample, "Down"] <- sum(res_thres$threshold == "Down")
+    de_df[de_df$sample == sample, "NotSig"] <- sum(res_thres$threshold == "Not Sig")
+
+  v_plot <- ggplot(res_thres) +
+    geom_point(aes(x = log2FoldChange, y = -log10(padj), colour = threshold)) +
+    xlab("log2 fold change") +
+    ylab("-log10 adjusted p-value") +
+    scale_color_manual(breaks=c("Up","Down",'Not Sig'),
+                       values=c('#f86d6d','#619CFF','gray')) +
+    labs(title = sample,
+         color = "Fold changes") + 
+    theme(plot.title = element_text(size = rel(1.3), hjust = 0.5),
+          axis.title = element_text(size = rel(1.15)))
+  
+  v_plot_list[[sample]] <- v_plot
+}
+
+wrap_plots(v_plot_list, ncol = 2) + 
+  plot_layout(guides = "collect") + 
+  plot_annotation(title = paste0('Volcano plots (10mM/1mM, padj<', padj_cutoff, ', l2fc>', log2fc_cutoff,')'))
+
+```
+
+number of DE genes in each sample
+```{r}
+de_df
+```
+
+### 3.3 Correlation of LFCs of DEGs
+
+compare log2FC of DE genes between samples.
+
+```{r}
+#merge log2FC values from all res tables into one dataframe. Only take significant genes
+lfc_df <- data.frame()
+for (i in 1:length(res_list)) {
+  sample <- names(res_list[i])
+  temp <- res_list[[i]] %>% 
+    as.data.frame() %>%
+    mutate(padj = as.numeric(padj)) %>% 
+    filter(padj < padj_cutoff) %>% 
+    select(GeneID, log2FC = log2FoldChange)
+  
+  # Add column name for the specific sample's log2FC
+  colnames(temp)[2] <- sample
+  
+  # Merge the data frames by GeneID
+  if (nrow(lfc_df) == 0) {
+    lfc_df <- temp  # Initialize df with the first table
+  } else {
+    lfc_df <- merge(lfc_df, temp, by = "GeneID", all = TRUE)  # Merge subsequent tables
+  }
+}
+```
+
+
+```{r, fig.width= 6, fig.height= 3}
+# then plot log2FC of sc and bulk against each other
+p1 <- ggplot(lfc_df, aes(x = Col0_Bulk, y = Col0)) +
+  geom_point() +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed") +
+  theme(plot.title = element_text(hjust = 0.5))
+
+p2 <- ggplot(lfc_df, aes(x = nlp7, y = Col0)) +
+  geom_point() +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed") +
+  theme(plot.title = element_text(hjust = 0.5))
+
+p3 <- ggplot(lfc_df, aes(x = anac032, y = Col0)) +
+  geom_point() +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed") +
+  theme(plot.title = element_text(hjust = 0.5))
+
+p1 + p2 + p3 + 
+  plot_layout(guides = "collect") + 
+  plot_annotation(title = "log2FC of significant DE genes (high/low N) in each sample \n (dashed line showing slope=1)") 
+```
+```{r}
+head(lfc_df)
+```
+
+### 3.4 Correlation heatmaps
+Correlation of log2FCs between samples, calculated by Pearson correlation.
+
+```{r}
+cor_lfc <- lfc_df %>% 
+  column_to_rownames(var = "GeneID") %>%
+  na.omit() %>% 
+  cor(method = "pearson")
+
+print(cor_lfc)
+
+pheatmap(cor_lfc, angle_col = 45,treeheight_row = 0, treeheight_col = 0)
+
+```
+
+## 4 Comparison of DEGs between sc and bulk RNAseq
+
+1. Check how many DEGs in each sample, and their overlaps.
+2. Check how many DEGs are also among the protoplasting-induced genes (Denyer2019, Table S1). Genes with abs("Log2 FC") > 2 and adjusted p<0.05 are used here, which were also used in Shahan2022 and Nolan2023. Genes were loaded in Section 0
+
+
+```{r}
+print(paste0("Number of protoplast-affected genes: ", length(protoplast)))
+print(paste0("Number of protoplast-affected genes present in sc RNAseq: ", length(intersect(protoplast, rownames(dds_sc)))))
+print(paste0("Number of protoplast-affected genes present in bulk RNAseq: ", length(intersect(protoplast, rownames(dds_bulk)))))
+
+```
+### Venn/upset plots
+
+```{r, fig.width=4, fig.height=2}
+vlists_nitrate_up <- list()
+for (i in 1:length(res_list)) {
+  sample <- names(res_list[i])
+  
+  temp <- res_list[[i]] %>% 
+    as.data.frame() %>%
+    mutate(padj = as.numeric(padj)) %>% 
+    filter(padj < padj_cutoff & log2FoldChange > log2fc_cutoff) %>% 
+    select(GeneID)
+  
+  vlists_nitrate_up[[sample]] <- unlist(temp)
+}
+
+p1 <- ggvenn::ggvenn(list("sc" = vlists_nitrate_up[["Col0"]], "Bulk" = vlists_nitrate_up[["Col0_Bulk"]]), fill_color = venn_cols[1:2], show_percentage = FALSE) + ggtitle("Up")
+p1
+```
+
+```{r, fig.width=4, fig.height=2}
+euler_fit <- euler(list("sc" = vlists_nitrate_up[["Col0"]], 
+                        "Bulk" = vlists_nitrate_up[["Col0_Bulk"]]))
+p1_euler <- plot(euler_fit, 
+     fills = list(fill = venn_cols[1:2], alpha = 0.5),
+     labels = TRUE,
+     quantities = TRUE,
+     main = "Up")
+p1_euler
+```
+
+
+```{r}
+# add protoplast-affected genes to the list
+vlists_nitrate_up[["protoplast"]] <- protoplast
+
+all_genes <- unique(unlist(vlists_nitrate_up))
+up_df <- data.frame(Gene = all_genes) 
+
+for (sample in names(vlists_nitrate_up)) {
+  up_df[[sample]] <- ifelse(up_df$Gene %in% vlists_nitrate_up[[sample]], 1, 0)
+}
+
+theme_set(ggplot2::theme_gray()) #reset to default theme for upset plots
+upset(up_df, sets = c("Col0_Bulk","Col0", "anac032","nlp7","protoplast"), keep.order = FALSE)
+```
+
+
+```{r, fig.width=4, fig.height=2}
+vlists_nitrate_down <- list()
+for (i in 1:length(res_list)) {
+  sample <- names(res_list[i])
+  
+  temp <- res_list[[i]] %>% 
+    as.data.frame() %>%
+    mutate(padj = as.numeric(padj)) %>% 
+    filter(padj < padj_cutoff & log2FoldChange < -log2fc_cutoff) %>% 
+    select(GeneID)
+  vlists_nitrate_down[[sample]] <- unlist(temp)
+}
+
+p2 <- ggvenn::ggvenn(list("sc" = vlists_nitrate_down[["Col0"]], "Bulk" = vlists_nitrate_down[["Col0_Bulk"]]), fill_color = venn_cols[1:2], show_percentage = FALSE) + ggtitle("Down")
+p2
+```
+```{r, fig.width=4, fig.height=2}
+euler_fit <- euler(list("sc" = vlists_nitrate_down[["Col0"]], 
+                        "Bulk" = vlists_nitrate_down[["Col0_Bulk"]]))
+p2_euler <- plot(euler_fit, 
+     fills = list(fill = venn_cols[1:2], alpha = 0.5),
+     labels = TRUE,
+     quantities = TRUE,
+     main = "Down")
+p2_euler
+```
+
+```{r}
+vlists_nitrate_down[["protoplast"]] <- protoplast
+
+all_genes <- unique(unlist(vlists_nitrate_down))
+down_df <- data.frame(Gene = all_genes) 
+
+for (sample in names(vlists_nitrate_down)) {
+  down_df[[sample]] <- ifelse(down_df$Gene %in% vlists_nitrate_down[[sample]], 1, 0)
+}
+
+upset(down_df, sets = c("Col0_Bulk","Col0", "anac032","nlp7","protoplast"), keep.order = FALSE)
+```
+
+```{r, fig.width=4, fig.height=4}
+p1/p2 + 
+  plot_annotation(title = "DEGs (10mM/1mM) between\nsc and bulk WT Col-0")
+```
+
+```{r, fig.width=4, fig.height=4}
+grid.arrange(p1_euler, p2_euler, ncol = 1,
+             top = textGrob("DEGs (10mM/1mM) between\nsc and bulk WT Col-0", gp=gpar(fontsize=12)))
+```
+
+### fisher's exact test
+
+significance test of overlap between sc and bulk DEGs
+```{r}
+sc_genes   <- vlists_nitrate_up[["Col0"]]
+bulk_genes <- vlists_nitrate_up[["Col0_Bulk"]]
+
+overlap    <- length(intersect(sc_genes, bulk_genes))
+sc_only    <- length(setdiff(sc_genes, bulk_genes))
+bulk_only  <- length(setdiff(bulk_genes, sc_genes))
+neither    <- length(all_genes) - overlap - sc_only - bulk_only
+
+mat <- matrix(
+  c(overlap, sc_only,
+    bulk_only, neither),
+  nrow = 2,
+  byrow = TRUE,
+  dimnames = list(
+    scRNA = c("DE", "Not_DE"),
+    Bulk  = c("DE", "Not_DE")
+  )
+)
+
+mat
+```
+
+```{r}
+fisher.test(mat)
+```
+
+```{r}
+sc_genes   <- vlists_nitrate_down[["Col0"]]
+bulk_genes <- vlists_nitrate_down[["Col0_Bulk"]]
+
+overlap    <- length(intersect(sc_genes, bulk_genes))
+sc_only    <- length(setdiff(sc_genes, bulk_genes))
+bulk_only  <- length(setdiff(bulk_genes, sc_genes))
+neither    <- length(all_genes) - overlap - sc_only - bulk_only
+
+mat <- matrix(
+  c(overlap, sc_only,
+    bulk_only, neither),
+  nrow = 2,
+  byrow = TRUE,
+  dimnames = list(
+    scRNA = c("DE", "Not_DE"),
+    Bulk  = c("DE", "Not_DE")
+  )
+)
+
+mat
+fisher.test(mat)
+
+```
+
+```{r}
+theme_set(theme_classic()) #reset to classic theme
+```
+
+### percentage
+
+```{r}
+# calculate number DEGs in each sample, and the proportion of protoplast-affected genes
+de_matrix <- data.frame(sample = names(vlists_nitrate_up),
+                        Up = sapply(vlists_nitrate_up, length),
+                        Protoplast_up = sapply(vlists_nitrate_up, function(x) sum(protoplast %in% x)),
+                        Down = sapply(vlists_nitrate_down, length),
+                        Protoplast_down = sapply(vlists_nitrate_down, function(x) sum(protoplast %in% x))) %>% 
+  filter(sample != "protoplast") %>% 
+  mutate(sample = factor(sample, levels = c("Col0_Bulk", "Col0","anac032","nlp7"))) 
+
+de_matrix
+```
+
+
+```{r}
+#make a plot for percentage of protoplast-affected genes
+de_matrix %>% 
+  mutate(Up = round(Protoplast_up/Up*100, 2),
+         Down = round(Protoplast_down/Down*100, 2)) %>% 
+  select(sample,Up,Down) %>%
+  pivot_longer(cols = c(Up, Down), names_to = "type", values_to = "percentage") %>% 
+  mutate(type = factor(type, levels = c("Up","Down"))) %>% 
+  ggplot(aes(x = sample, y = percentage, fill = type)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(title = "Proportion of protoplast-affected genes in DEGs",
+       x = "",
+       y = "Percentage %") +
+  guides(fill = guide_legend(title = "Type")) 
+```
+
+No significant differences in the proportion of protoplast-affected genes across datasets.
+
+## 5 GO analysis
+
+GO enrichment analysis of shared DEGs between sc and bulk Col-0 WT. 
+
+### Up-DEGs
+
+```{r, fig.width=7, fig.height=3.5}
+overlap_up <- Reduce(intersect, vlists_nitrate_up[c("Col0", "Col0_Bulk")])
+
+ego_de <- enrichGO(
+  gene           = overlap_up,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(dds_combined)
+)
+
+ego_de@result %>%
+  top_n(10, -log10(pvalue)) %>%
+  ggplot(aes(x = -log10(pvalue), y = reorder(Description, -log10(pvalue)))) + 
+  geom_point(aes(size = FoldEnrichment)) +
+  labs(x = "-log10(pvalue)", y = "", title = "Top 10 GO terms enriched\namong shared Up-DEGs")+
+  theme(axis.text = element_text(size = 12),
+        axis.title = element_text(size = 12)) 
+```
+
+### Down-DEGs
+
+```{r, fig.width=7, fig.height=3.5}
+overlap_down <- Reduce(intersect, vlists_nitrate_down[c("Col0", "Col0_Bulk")])
+
+ego_de <- enrichGO(
+  gene           = overlap_down,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(dds_combined)
+)
+
+ego_de@result %>%
+  top_n(10, -log10(pvalue)) %>%
+  ggplot(aes(x = -log10(pvalue), y = reorder(Description, -log10(pvalue)))) + 
+  geom_point(aes(size = FoldEnrichment)) +
+  labs(x = "-log10(pvalue)", y = "", title = "Top 10 GO terms enriched\namong shared Down-DEGs") +
+  theme(axis.text = element_text(size = 12),
+        axis.title = element_text(size = 12))
+
+```
+
+### Both Up and Down DEGs
+
+```{r, fig.width=7, fig.height=3.5}
+overlap <- c(overlap_up, overlap_down)
+
+ego_de <- enrichGO(
+  gene           = overlap,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(dds_combined)
+)
+
+ego_de@result %>%
+  top_n(10, -log10(pvalue)) %>%
+  ggplot(aes(x = -log10(pvalue), y = reorder(Description, -log10(pvalue)))) + 
+  geom_point(aes(size = FoldEnrichment)) +
+  labs(x = "-log10(pvalue)", y = "", title = "Top 10 GO terms enriched\namong shared DEGs") +
+  theme(axis.text = element_text(size = 12),
+        axis.title = element_text(size = 12))
+
+```
+
+## SesssionInfo
+
+```{r}
+sessionInfo()
+```
+

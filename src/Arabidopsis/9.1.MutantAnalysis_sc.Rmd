@@ -1,0 +1,1259 @@
+---
+title: "9.1 Mutant analysis"
+author: "ZD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+Current Hypotheses: 
+
+- Targets of NLP7 maintain cell-type specific expression (something else controls expression pattern) and lose nitrate-responses. 
+- When there is more NLP7 in these populations (anac032) there are more responses. 
+- NLP7-controlled programs are enriched in specific cell type(s).
+
+## 0. Load libraries
+
+```{r}
+suppressMessages({
+  library(Seurat)
+  library(patchwork)
+  library(plotly)
+  library(knitr)
+  library(org.At.tair.db)
+  library(UpSetR)
+  library(pheatmap)
+  library(DESeq2)
+  library(eulerr)
+  library(ggvenn)
+  library(readxl)
+  library(tidytext) 
+  library(scales)
+  library(ggalluvial)
+  library(clusterProfiler)
+  library(tidyverse)
+  })
+source('../Functions.R')
+source("../Utilities.R")
+mem.maxVSize(73728)
+
+# Set parameters
+saverds <- TRUE
+anno_version <- "celltype_v1.1"
+celltype_levels <- celltype_levels_v1.1
+
+int_arab <- readRDS(paste0(results_dir, "arab_subpop_6.2.rds"))
+
+allgenes_arab <- readLines(paste0(results_dir, "Allgenes_in_int_arab_sc.txt")) 
+```
+
+## 1. Overall patterns of NLP7 up- and downstream genes
+
+wt
+```{r}
+wt <- subset(int_arab, subset = genotype == "Col0")
+
+wt <- AddModuleScore(wt, features = list(nxt_root), name = "nxt_root")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir), name = "NLP7_dir_targets_Alvarez20", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga1_targets), name = "TGA1_targets_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga4_targets), name = "TGA4_targets_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(n_transporter$GeneID), name = "N_Transporter", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(aa$GeneID), name = "AA_Metabolism", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(n_assimilation$GeneID), name = "N_Assimilation", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_indir), name = "NLP7_indir_targets_Alvarez20", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(liu22), name = "NLP7_targets_Liu22", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(marchive13), name = "NLP7_targets_Marchive13", assay = "RNA")
+
+```
+
+```{r}
+wt$celltype_v1.1_N <- paste0(wt$celltype_v1.1, "-", wt$nitrate)
+# Calculate average expression for each gene in each cell type
+avg_exp <- AverageExpression(wt, features = unique(c(n_transporter$GeneID, n_assimilation$GeneID, alvarez20_dir)), group.by = "celltype_v1.1_N", assay = "RNA",return.seurat = TRUE)
+# Z-score normalization
+avg_exp <- ScaleData(avg_exp)
+```
+
+
+
+```{r, fig.width=4.5, fig.height=4}
+col_orders <- rep(celltype_levels, each = 2) %>%  paste(c("1mM", "10mM"), sep = "-")
+geneset <- intersect(alvarez20_dir, rownames(avg_exp))
+ph_wt <- LayerData(avg_exp, layer = "scale.data")[geneset,] %>% 
+  as.data.frame() %>%
+  relocate(col_orders) %>% 
+  pheatmap::pheatmap(cluster_cols = FALSE,
+           show_rownames = FALSE,
+         angle_col = 90,
+         main = "Scaled Ave. Exp. of NLP7 Direct Targets")
+gene_order_wt <- rownames(LayerData(avg_exp, layer = "scale.data")[geneset,])[ph_wt$tree_row$order]
+
+```
+
+
+```{r}
+nlp7 <- subset(int_arab, subset = genotype == "nlp7")
+nlp7$celltype_v1.1_N <- paste0(nlp7$celltype_v1.1, "-", nlp7$nitrate)
+# Calculate average expression for each gene in each cell type
+avg_nlp <- AverageExpression(nlp7, features = unique(c(n_transporter$GeneID, n_assimilation$GeneID, alvarez20_dir)), group.by = "celltype_v1.1_N", assay = "RNA",return.seurat = TRUE)
+# Z-score normalization
+avg_nlp <- ScaleData(avg_nlp)
+```
+
+
+```{r, fig.width=3.7, fig.height=4}
+LayerData(avg_nlp, layer = "scale.data")[gene_order_wt,] %>%
+  as.data.frame() %>%
+  relocate(all_of(col_orders)) %>%
+  pheatmap::pheatmap(cluster_cols = FALSE,
+                     cluster_rows = FALSE,  
+                     show_rownames = FALSE,
+                     angle_col = 90,
+                     main = "nlp7")
+```
+
+```{r, fig.width=3.7, fig.height=4}
+anac032 <- subset(int_arab, subset = genotype == "anac032")
+anac032$celltype_v1.1_N <- paste0(anac032$celltype_v1.1, "-", anac032$nitrate)
+# Calculate average expression for each gene in each cell type
+avg_anac <- AverageExpression(anac032, features = unique(c(n_transporter$GeneID, n_assimilation$GeneID, alvarez20_dir)), group.by = "celltype_v1.1_N", assay = "RNA",return.seurat = TRUE)
+# Z-score normalization
+avg_anac <- ScaleData(avg_anac)
+
+LayerData(avg_anac, layer = "scale.data")[gene_order_wt,] %>%
+  as.data.frame() %>%
+  relocate(all_of(col_orders)) %>%
+  pheatmap::pheatmap(cluster_cols = FALSE,
+                     cluster_rows = FALSE,  
+                     show_rownames = FALSE,
+                     angle_col = 90,
+                     main = "anac032")
+```
+
+```{r}
+features <- c("AT3G61830","AT1G77450","AT4G24020","nxt_root1","NLP7_dir_targets_Alvarez201", "NLP7_indir_targets_Alvarez201", "NLP7_targets_Liu221", "NLP7_targets_Marchive131")
+features_labels <- c("ARF18","ANAC032","NLP7", "N_Res_Genes","NLP7_dir", "NLP7_indir", "NLP7_Liu22", "NLP7_Marchive13")
+Idents(wt) <- "celltype_v1.1"
+DotPlot(wt, 
+        features = features,
+        cols = "RdBu") + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) 
+```
+
+## 2. specificity
+
+1) how many NLP7 targets appear as conserved markers in each cell type? Are they more likely to be conserved markers than non-targets?
+2) do specificity change in nlp7 vs WT? 
+
+### prepare
+
+```{r}
+marker_list <- list()
+for (i in celltype_levels) {
+    conserved_markers <- read_csv(paste0(results_dir, "conserved_markers_celltype/wt_only-", i, ".csv"),show_col_types = FALSE) %>%
+        dplyr::filter(max_pval < padj_cutoff)
+
+    # calculate the mean avg_log2FC of all samples
+    conserved_markers$avg_log2FC <- rowMeans(conserved_markers %>%
+        dplyr::select(ends_with("avg_log2FC")), na.rm = TRUE)
+    conserved_markers$avg_pct.1 <- rowMeans(conserved_markers %>%
+        dplyr::select(ends_with("pct.1")), na.rm = TRUE)
+    conserved_markers$avg_pct.2 <- rowMeans(conserved_markers %>%
+        dplyr::select(ends_with("pct.2")), na.rm = TRUE)
+
+    marker_list[[i]] <- conserved_markers %>%
+        dplyr::select(gene, avg_log2FC, avg_pct.1, avg_pct.2, max_pval) %>%
+        dplyr::filter(avg_log2FC > log2fc_cutoff) %>%
+        pull(gene)
+
+}
+
+celltype_markers_wt <- stack(marker_list)
+colnames(celltype_markers_wt) <- c("gene", "celltype")
+```
+```{r}
+celltype_markers_wt %>%
+    group_by(celltype) %>%
+    summarise(n = n()) %>%
+    arrange(desc(n)) %>%
+    kable()
+```
+
+```{r}
+marker_list <- list()
+for (i in celltype_levels) {
+    conserved_markers <- read_csv(paste0(results_dir, "conserved_markers_celltype/nlp7_only-", i, ".csv"),show_col_types = FALSE) %>%
+        dplyr::filter(max_pval < padj_cutoff)
+
+    # calculate the mean avg_log2FC of all samples
+    conserved_markers$avg_log2FC <- rowMeans(conserved_markers %>%
+        dplyr::select(ends_with("avg_log2FC")), na.rm = TRUE)
+    conserved_markers$avg_pct.1 <- rowMeans(conserved_markers %>%
+        dplyr::select(ends_with("pct.1")), na.rm = TRUE)
+    conserved_markers$avg_pct.2 <- rowMeans(conserved_markers %>%
+        dplyr::select(ends_with("pct.2")), na.rm = TRUE)
+
+    marker_list[[i]] <- conserved_markers %>%
+        dplyr::select(gene, avg_log2FC, avg_pct.1, avg_pct.2, max_pval) %>%
+        dplyr::filter(avg_log2FC > log2fc_cutoff) %>%
+        pull(gene)
+
+}
+
+celltype_markers_nlp7 <- stack(marker_list)
+colnames(celltype_markers_nlp7) <- c("gene", "celltype")
+```
+
+```{r}
+marker_list <- list()
+for (i in celltype_levels) {
+    conserved_markers <- read_csv(paste0(results_dir, "conserved_markers_celltype/anac032_only-", i, ".csv"),show_col_types = FALSE) %>%
+        dplyr::filter(max_pval < padj_cutoff)
+
+    # calculate the mean avg_log2FC of all samples
+    conserved_markers$avg_log2FC <- rowMeans(conserved_markers %>%
+        dplyr::select(ends_with("avg_log2FC")), na.rm = TRUE)
+    conserved_markers$avg_pct.1 <- rowMeans(conserved_markers %>%
+        dplyr::select(ends_with("pct.1")), na.rm = TRUE)
+    conserved_markers$avg_pct.2 <- rowMeans(conserved_markers %>%
+        dplyr::select(ends_with("pct.2")), na.rm = TRUE)
+
+    marker_list[[i]] <- conserved_markers %>%
+        dplyr::select(gene, avg_log2FC, avg_pct.1, avg_pct.2, max_pval) %>%
+        dplyr::filter(avg_log2FC > log2fc_cutoff) %>%
+        pull(gene)
+
+}
+
+celltype_markers_anac032 <- stack(marker_list)
+colnames(celltype_markers_anac032) <- c("gene", "celltype")
+```
+
+### wt
+
+```{r}
+all_genes <- rownames(int_arab)
+
+df_spec_res <- data.frame(GeneID = all_genes)
+
+df_spec_res <- df_spec_res %>%
+    left_join(celltype_markers_wt %>%
+        group_by(gene) %>%
+        summarise(Enrichment = paste(unique(celltype), collapse = "; ")) %>%
+        ungroup(), by = c(GeneID = "gene"))
+```
+
+```{r}
+if (!exists("de_geno_list")) de_geno_list <- readRDS(paste0(results_dir, "DE_arab_v1.1.rds")) 
+
+de_cellgroup_list <- de_geno_list[["Col0"]] 
+
+# Extract nitrogen responsiveness from DE cellgroup list
+responsive_map <- map2_dfr(de_cellgroup_list, names(de_cellgroup_list), ~.x %>%
+    dplyr::filter(FM_threshold != "Not Sig" | DESeq2_threshold != "Not Sig") %>%
+    dplyr::mutate(cellgroup = .y) %>%
+    dplyr::select(gene, cellgroup))
+
+# Summarise responsiveness per gene
+gene_responsiveness <- responsive_map %>%
+    group_by(gene) %>%
+    summarise(Responsiveness = paste(sort(unique(cellgroup)), collapse = "; "))
+
+df_spec_res <- df_spec_res %>%
+    left_join(gene_responsiveness, by = c(GeneID = "gene")) %>%
+    dplyr::mutate(Responsiveness = ifelse(is.na(Responsiveness), "No", Responsiveness))
+```
+
+```{r}
+df_spec_res <- df_spec_res %>%
+    dplyr::mutate(match_enriched_and_responsive = map2_lgl(Enrichment, Responsiveness,
+        function(spec, resp) {
+            if (is.na(spec) || resp == "No") {
+                return(FALSE)
+            } else {
+                # split both strings into lists
+                spec_vec <- str_split(spec, ";\\s*")[[1]]
+                resp_vec <- str_split(resp, ";\\s*")[[1]]
+                # return TRUE if any overlap
+                any(spec_vec %in% resp_vec)
+            }
+        }))
+
+df_spec_res <- df_spec_res %>%
+    dplyr::mutate(category = case_when(
+      is.na(Enrichment) & Responsiveness == "No" ~ "None", 
+      !is.na(Enrichment) & Responsiveness == "No" ~ "Enriched only", 
+      is.na(Enrichment) & Responsiveness != "No" ~ "Responsive only", 
+      !is.na(Enrichment) & Responsiveness != "No" & match_enriched_and_responsive == FALSE ~ "Enriched + Responsive (Mismatch)",
+      !is.na(Enrichment) & Responsiveness != "No" & match_enriched_and_responsive ==
+            TRUE ~ "Matched"))
+
+df_spec_res$GeneName <- mapIds(org.At.tair.db, keys = df_spec_res$GeneID, column = "SYMBOL",
+    keytype = "TAIR", multiVals = "first")
+df_spec_res$Description <- mapIds(org.At.tair.db, keys = df_spec_res$GeneID, column = "GENENAME",
+    keytype = "TAIR", multiVals = "first")
+head(df_spec_res)
+```
+
+
+```{r}
+# Bar plot
+bar_data <- df_spec_res %>%
+    count(category) %>%
+    mutate(category = factor(category, levels = c("None", "Enriched only", "Responsive only",
+        "Enriched + Responsive (Mismatch)", "Matched")))
+
+bar_plot <- ggplot(bar_data, aes(x = category, y = n, fill = category)) + 
+  geom_col(width = 0.7) +
+  geom_text(aes(label = n), vjust = -0.5, size = 4) + 
+  scale_fill_manual(values = c(None = "gray80",
+    `Enriched only` = "#66c2a5", `Responsive only` = "#8da0cb", `Enriched + Responsive (Mismatch)` = "#ffd92f",
+    Matched = "#fc8d62")) + 
+  labs(x = NULL, y = "Number of Genes") + 
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) + 
+  ylim(0,max(bar_data$n) * 1.1) + 
+  NoLegend()
+
+# Category annotation table as a tile plot
+annotation_table <- tibble(category = factor(c("None", "Enriched only", "Responsive only",
+    "Enriched + Responsive (Mismatch)", "Matched"), 
+    levels = levels(bar_data$category)),
+    enrichment = c("-", "+", "-", "+", "+"), 
+    responsiveness = c("-", "-", "+", "+","+"))
+
+# Turn long for plotting with ggplot
+annotation_long <- annotation_table %>%
+    pivot_longer(cols = c(enrichment, responsiveness), names_to = "type", values_to = "value")
+
+annotation_plot <- ggplot(annotation_long, aes(x = category, y = type, label = value)) +
+  geom_tile(fill = "white", color = "black") + 
+  geom_text(size = 4.5) + 
+  theme_void() +
+  theme(axis.text.x = element_text(size = 10, angle = 45, hjust = 1, vjust = 1),
+        axis.text.y = element_text(size = 11, face = "bold"))
+
+# Combine the plots vertically
+bar_plot/annotation_plot + plot_layout(heights = c(4, 1))
+```
+
+```{r}
+matched_genes <- df_spec_res %>%
+  dplyr::filter(category == "Matched") %>%
+  dplyr::select(GeneID, Enrichment, Responsiveness)
+
+matched_long <- matched_genes %>%
+  separate_rows(Enrichment, sep = ";\\s*") %>%
+  separate_rows(Responsiveness, sep = ";\\s*") %>%
+  dplyr::filter(Enrichment == Responsiveness)  # Keep true overlaps
+
+matched_group_counts <- matched_long %>%
+  dplyr::count(Enrichment) %>%
+  dplyr::rename(CellGroup = Enrichment, n_genes = n)
+
+p2 <- ggplot(matched_group_counts, aes(x = reorder(CellGroup, -n_genes), y = n_genes)) +
+  geom_col() +
+  geom_text(aes(label = n_genes), hjust = -0.2, size = 4) +  # labels just outside bars
+  labs(
+    title = "Genes Matching \nEnrichment and Responsiveness",
+    x = "Cell Group",
+    y = "Number of Genes"
+  ) +
+  coord_flip() +
+  ylim(0, max(matched_group_counts$n_genes) * 1.1)  # add headroom for labels
+
+p2
+```
+
+how about nlp7 targets
+```{r}
+matched_genes <- df_spec_res %>%
+  dplyr::filter(category == "Matched") %>%
+  dplyr::filter(GeneID %in% alvarez20_dir) %>%
+  dplyr::select(GeneID, Enrichment, Responsiveness)
+
+matched_long <- matched_genes %>%
+  separate_rows(Enrichment, sep = ";\\s*") %>%
+  separate_rows(Responsiveness, sep = ";\\s*") %>%
+  dplyr::filter(Enrichment == Responsiveness)  # Keep true overlaps
+
+matched_group_counts <- matched_long %>%
+  dplyr::count(Enrichment) %>%
+  dplyr::rename(CellGroup = Enrichment, n_genes = n)
+
+ggplot(matched_group_counts, aes(x = reorder(CellGroup, -n_genes), y = n_genes)) +
+  geom_col() +
+  geom_text(aes(label = n_genes), hjust = -0.2, size = 4) +  # labels just outside bars
+  labs(
+    title = "Genes Matching \nEnrichment and Responsiveness",
+    x = "Cell Group",
+    y = "Number of Genes"
+  ) +
+  coord_flip() +
+  ylim(0, max(matched_group_counts$n_genes) * 1.1)  # add headroom for labels
+
+
+```
+
+Just show NLP7 targets:
+```{r}
+df_spec_res %>%
+  filter(GeneID %in% alvarez20_dir) %>%
+  count(category) %>% 
+  ggplot(aes(x = reorder(category, -n), y = n, fill = category)) +
+  geom_col(width = 0.7) + 
+  geom_text(aes(label = n), vjust = -0.5, size = 4) + 
+  scale_fill_manual(values = c(None = "gray80",
+                               `Enriched only` = "#66c2a5", 
+                               `Responsive only` = "#8da0cb", 
+                               `Enriched + Responsive (Mismatch)` = "#ffd92f",
+                               Matched = "#fc8d62")) + 
+  labs(x = "Gene Category", y = "Number of Genes", title = "Gene Categorisation by \nEnrichment and N-Responsiveness") +
+    theme(legend.position = "none", axis.text.x = element_text(angle = 45,
+    hjust = 1)) 
+
+```
+
+```{r}
+#rename colnames to _wt
+df_spec_res <- df_spec_res %>%
+    rename_with(~ paste0(., "_wt"), c(Enrichment, Responsiveness, category, match_enriched_and_responsive))
+head(df_spec_res)
+```
+
+Question next is how CTEGs change or retain CTE in nlp7 and anac032: 
+
+### nlp7
+
+
+```{r}
+df_spec_res <- df_spec_res %>%
+    left_join(celltype_markers_nlp7 %>%
+        group_by(gene) %>%
+        summarise(Enrichment = paste(unique(celltype), collapse = "; ")) %>%
+        ungroup(), by = c(GeneID = "gene"))
+```
+
+```{r}
+if (!exists("de_geno_list")) de_geno_list <- readRDS(paste0(results_dir, "DE_arab_v1.1.rds")) 
+
+de_cellgroup_list <- de_geno_list[["nlp7"]] 
+
+# Extract nitrogen responsiveness from DE cellgroup list
+responsive_map <- map2_dfr(de_cellgroup_list, names(de_cellgroup_list), ~.x %>%
+    dplyr::filter(FM_threshold != "Not Sig" | DESeq2_threshold != "Not Sig") %>%
+    dplyr::mutate(cellgroup = .y) %>%
+    dplyr::select(gene, cellgroup))
+
+# Summarise responsiveness per gene
+gene_responsiveness <- responsive_map %>%
+    group_by(gene) %>%
+    summarise(Responsiveness = paste(sort(unique(cellgroup)), collapse = "; "))
+
+df_spec_res <- df_spec_res %>%
+    left_join(gene_responsiveness, by = c(GeneID = "gene")) %>%
+    dplyr::mutate(Responsiveness = ifelse(is.na(Responsiveness), "No", Responsiveness))
+```
+
+```{r}
+df_spec_res <- df_spec_res %>%
+    dplyr::mutate(match_enriched_and_responsive = map2_lgl(Enrichment, Responsiveness,
+        function(spec, resp) {
+            if (is.na(spec) || resp == "No") {
+                return(FALSE)
+            } else {
+                # split both strings into lists
+                spec_vec <- str_split(spec, ";\\s*")[[1]]
+                resp_vec <- str_split(resp, ";\\s*")[[1]]
+                # return TRUE if any overlap
+                any(spec_vec %in% resp_vec)
+            }
+        }))
+
+df_spec_res <- df_spec_res %>%
+    dplyr::mutate(category = case_when(
+      is.na(Enrichment) & Responsiveness == "No" ~ "None", 
+      !is.na(Enrichment) & Responsiveness == "No" ~ "Enriched only", 
+      is.na(Enrichment) & Responsiveness != "No" ~ "Responsive only", 
+      !is.na(Enrichment) & Responsiveness != "No" & match_enriched_and_responsive == FALSE ~ "Enriched + Responsive (Mismatch)",
+      !is.na(Enrichment) & Responsiveness != "No" & match_enriched_and_responsive ==
+            TRUE ~ "Matched"))
+
+head(df_spec_res)
+```
+
+```{r}
+df_spec_res %>%
+    count(category) %>%
+    arrange(desc(n))
+```
+
+```{r}
+# Bar plot
+bar_data <- df_spec_res %>%
+    count(category) %>%
+    mutate(category = factor(category, levels = c("None", "Enriched only", "Responsive only",
+        "Enriched + Responsive (Mismatch)", "Matched")))
+
+bar_plot <- ggplot(bar_data, aes(x = category, y = n, fill = category)) + geom_col(width = 0.7) +
+    geom_text(aes(label = n), vjust = -0.5, size = 4) + scale_fill_manual(values = c(None = "gray80",
+    `Enriched only` = "#66c2a5", `Responsive only` = "#8da0cb", `Enriched + Responsive (Mismatch)` = "#ffd92f",
+    Matched = "#fc8d62")) + labs(x = NULL, y = "Number of Genes") + 
+    theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) + ylim(0,
+    max(bar_data$n) * 1.1) + NoLegend()
+
+# Combine the plots vertically
+bar_plot/annotation_plot + plot_layout(heights = c(4, 1)) + plot_annotation("nlp7")
+```
+
+```{r}
+matched_genes <- df_spec_res %>%
+  dplyr::filter(category == "Matched") %>%
+  dplyr::select(GeneID, Enrichment, Responsiveness)
+
+matched_long <- matched_genes %>%
+  separate_rows(Enrichment, sep = ";\\s*") %>%
+  separate_rows(Responsiveness, sep = ";\\s*") %>%
+  dplyr::filter(Enrichment == Responsiveness)  # Keep true overlaps
+
+matched_group_counts <- matched_long %>%
+  dplyr::count(Enrichment) %>%
+  dplyr::rename(CellGroup = Enrichment, n_genes = n)
+
+ggplot(matched_group_counts, aes(x = reorder(CellGroup, -n_genes), y = n_genes)) +
+  geom_col() +
+  geom_text(aes(label = n_genes), hjust = -0.2, size = 4) +  # labels just outside bars
+  labs(
+    title = "Genes Matching \nEnrichment and Responsiveness",
+    x = "Cell Group",
+    y = "Number of Genes"
+  ) +
+  coord_flip() +
+  ylim(0, max(matched_group_counts$n_genes) * 1.1)  # add headroom for labels
+
+```
+
+how about nlp7 targets
+```{r}
+matched_genes <- df_spec_res %>%
+  dplyr::filter(category == "Matched") %>%
+  dplyr::filter(GeneID %in% alvarez20_dir) %>%
+  dplyr::select(GeneID, Enrichment, Responsiveness)
+
+matched_long <- matched_genes %>%
+  separate_rows(Enrichment, sep = ";\\s*") %>%
+  separate_rows(Responsiveness, sep = ";\\s*") %>%
+  dplyr::filter(Enrichment == Responsiveness)  # Keep true overlaps
+
+matched_group_counts <- matched_long %>%
+  dplyr::count(Enrichment) %>%
+  dplyr::rename(CellGroup = Enrichment, n_genes = n)
+
+ggplot(matched_group_counts, aes(x = reorder(CellGroup, -n_genes), y = n_genes)) +
+  geom_col() +
+  geom_text(aes(label = n_genes), hjust = -0.2, size = 4) +  # labels just outside bars
+  labs(
+    title = "Genes Matching \nEnrichment and Responsiveness",
+    x = "Cell Group",
+    y = "Number of Genes"
+  ) +
+  coord_flip() +
+  ylim(0, max(matched_group_counts$n_genes) * 1.1)  # add headroom for labels
+
+
+```
+```{r}
+df_spec_res %>%
+  filter(GeneID %in% alvarez20_dir) %>%
+  count(category) %>% 
+  ggplot(aes(x = reorder(category, -n), y = n, fill = category)) +
+  geom_col(width = 0.7) + 
+  geom_text(aes(label = n), vjust = -0.5, size = 4) + 
+  scale_fill_manual(values = c(None = "gray80",
+                               `Enriched only` = "#66c2a5", 
+                               `Responsive only` = "#8da0cb", 
+                               `Enriched + Responsive (Mismatch)` = "#ffd92f",
+                               Matched = "#fc8d62")) + 
+  labs(x = "Gene Category", y = "Number of Genes", title = "nlp7") +
+    theme(legend.position = "none", axis.text.x = element_text(angle = 45,
+    hjust = 1)) +
+  coord_cartesian(clip = "off") 
+
+```
+
+```{r}
+#rename colnames to _nlp7
+df_spec_res <- df_spec_res %>%
+    rename_with(~ paste0(., "_nlp7"), c(Enrichment, Responsiveness, category, match_enriched_and_responsive))
+head(df_spec_res)
+```
+
+### anac032
+
+```{r}
+df_spec_res <- df_spec_res %>%
+    left_join(celltype_markers_anac032 %>%
+        group_by(gene) %>%
+        summarise(Enrichment = paste(unique(celltype), collapse = "; ")) %>%
+        ungroup(), by = c(GeneID = "gene"))
+```
+
+```{r}
+if (!exists("de_geno_list")) de_geno_list <- readRDS(paste0(results_dir, "DE_arab_v1.1.rds")) 
+
+de_cellgroup_list <- de_geno_list[["anac032"]] 
+
+# Extract nitrogen responsiveness from DE cellgroup list
+responsive_map <- map2_dfr(de_cellgroup_list, names(de_cellgroup_list), ~.x %>%
+    dplyr::filter(FM_threshold != "Not Sig" | DESeq2_threshold != "Not Sig") %>%
+    dplyr::mutate(cellgroup = .y) %>%
+    dplyr::select(gene, cellgroup))
+
+# Summarise responsiveness per gene
+gene_responsiveness <- responsive_map %>%
+    group_by(gene) %>%
+    summarise(Responsiveness = paste(sort(unique(cellgroup)), collapse = "; "))
+
+df_spec_res <- df_spec_res %>%
+    left_join(gene_responsiveness, by = c(GeneID = "gene")) %>%
+    dplyr::mutate(Responsiveness = ifelse(is.na(Responsiveness), "No", Responsiveness))
+```
+
+```{r}
+df_spec_res <- df_spec_res %>%
+    dplyr::mutate(match_enriched_and_responsive = map2_lgl(Enrichment, Responsiveness,
+        function(spec, resp) {
+            if (is.na(spec) || resp == "No") {
+                return(FALSE)
+            } else {
+                # split both strings into lists
+                spec_vec <- str_split(spec, ";\\s*")[[1]]
+                resp_vec <- str_split(resp, ";\\s*")[[1]]
+                # return TRUE if any overlap
+                any(spec_vec %in% resp_vec)
+            }
+        }))
+
+df_spec_res <- df_spec_res %>%
+    dplyr::mutate(category = case_when(
+      is.na(Enrichment) & Responsiveness == "No" ~ "None", 
+      !is.na(Enrichment) & Responsiveness == "No" ~ "Enriched only", 
+      is.na(Enrichment) & Responsiveness != "No" ~ "Responsive only", 
+      !is.na(Enrichment) & Responsiveness != "No" & match_enriched_and_responsive == FALSE ~ "Enriched + Responsive (Mismatch)",
+      !is.na(Enrichment) & Responsiveness != "No" & match_enriched_and_responsive ==
+            TRUE ~ "Matched"))
+
+head(df_spec_res)
+```
+
+```{r}
+df_spec_res %>%
+    count(category) %>%
+    arrange(desc(n))
+
+```
+
+```{r}
+# Bar plot
+bar_data <- df_spec_res %>%
+    count(category) %>%
+    mutate(category = factor(category, levels = c("None", "Enriched only", "Responsive only",
+        "Enriched + Responsive (Mismatch)", "Matched")))
+
+bar_plot <- ggplot(bar_data, aes(x = category, y = n, fill = category)) + geom_col(width = 0.7) +
+    geom_text(aes(label = n), vjust = -0.5, size = 4) + scale_fill_manual(values = c(None = "gray80",
+    `Enriched only` = "#66c2a5", `Responsive only` = "#8da0cb", `Enriched + Responsive (Mismatch)` = "#ffd92f",
+    Matched = "#fc8d62")) + labs(x = NULL, y = "Number of Genes") + 
+    theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) + ylim(0,
+    max(bar_data$n) * 1.1) + NoLegend()
+
+
+# Combine the plots vertically
+bar_plot/annotation_plot + plot_layout(heights = c(4, 1)) + plot_annotation("anac032")
+```
+
+```{r}
+matched_genes <- df_spec_res %>%
+  dplyr::filter(category == "Matched") %>%
+  dplyr::select(GeneID, Enrichment, Responsiveness)
+
+matched_long <- matched_genes %>%
+  separate_rows(Enrichment, sep = ";\\s*") %>%
+  separate_rows(Responsiveness, sep = ";\\s*") %>%
+  dplyr::filter(Enrichment == Responsiveness)  # Keep true overlaps
+
+matched_group_counts <- matched_long %>%
+  dplyr::count(Enrichment) %>%
+  dplyr::rename(CellGroup = Enrichment, n_genes = n)
+
+ggplot(matched_group_counts, aes(x = reorder(CellGroup, -n_genes), y = n_genes)) +
+  geom_col() +
+  geom_text(aes(label = n_genes), hjust = -0.2, size = 4) +  # labels just outside bars
+  labs(
+    title = "Genes Matching \nEnrichment and Responsiveness",
+    x = "Cell Group",
+    y = "Number of Genes"
+  ) +
+  coord_flip() +
+  ylim(0, max(matched_group_counts$n_genes) * 1.1)  # add headroom for labels
+
+```
+
+how about nlp7 targets
+```{r}
+matched_genes <- df_spec_res %>%
+  dplyr::filter(category == "Matched") %>%
+  dplyr::filter(GeneID %in% alvarez20_dir) %>%
+  dplyr::select(GeneID, Enrichment, Responsiveness)
+
+matched_long <- matched_genes %>%
+  separate_rows(Enrichment, sep = ";\\s*") %>%
+  separate_rows(Responsiveness, sep = ";\\s*") %>%
+  dplyr::filter(Enrichment == Responsiveness)  # Keep true overlaps
+
+matched_group_counts <- matched_long %>%
+  dplyr::count(Enrichment) %>%
+  dplyr::rename(CellGroup = Enrichment, n_genes = n)
+
+ggplot(matched_group_counts, aes(x = reorder(CellGroup, -n_genes), y = n_genes)) +
+  geom_col() +
+  geom_text(aes(label = n_genes), hjust = -0.2, size = 4) +  # labels just outside bars
+  labs(
+    title = "Genes Matching \nEnrichment and Responsiveness",
+    x = "Cell Group",
+    y = "Number of Genes"
+  ) +
+  coord_flip() +
+  ylim(0, max(matched_group_counts$n_genes) * 1.1)  # add headroom for labels
+
+
+```
+```{r}
+df_spec_res %>%
+  filter(GeneID %in% alvarez20_dir) %>%
+  count(category) %>% 
+  ggplot(aes(x = reorder(category, -n), y = n, fill = category)) +
+  geom_col(width = 0.7) + 
+  geom_text(aes(label = n), vjust = -0.5, size = 4) + 
+  scale_fill_manual(values = c(None = "gray80",
+                               `Enriched only` = "#66c2a5", 
+                               `Responsive only` = "#8da0cb", 
+                               `Enriched + Responsive (Mismatch)` = "#ffd92f",
+                               Matched = "#fc8d62")) + 
+  labs(x = "Gene Category", y = "Number of Genes", title = "anac032") +
+    theme(legend.position = "none", axis.text.x = element_text(angle = 45,
+    hjust = 1)) +
+  coord_cartesian(clip = "off") 
+
+```
+
+```{r}
+#rename colnames to _anac032
+df_spec_res <- df_spec_res %>%
+    rename_with(~ paste0(., "_anac032"), c(Enrichment, Responsiveness, category, match_enriched_and_responsive))
+
+head(df_spec_res)
+```
+
+```{r}
+df_spec_res <- df_spec_res %>%
+  mutate(is_nlp7_target = GeneID %in% alvarez20_dir)
+# write_csv(df_spec_res, paste0(results_dir, "specificity_responsiveness_9.1.csv"))
+head(df_spec_res)
+```
+
+### summary
+
+Now test the hypothesis that NLP7 targets retain cell type enrichment, but change responsiveness, in mutants.
+
+```{r, fig.height=5, fig.width=6}
+celltypes_alluvial <- c(celltype_levels, "Multiple")
+# Generate default ggplot2 colors for those levels
+default_colors <- hue_pal()(length(celltypes_alluvial))
+names(default_colors) <- celltypes_alluvial
+
+# Add Not Enriched as gray
+manual_colors <- c(default_colors, "Not Enriched" = "gray85")
+
+alluvial_data <- df_spec_res %>%
+  filter(is_nlp7_target) %>%
+  filter(!is.na(Enrichment_wt) | !is.na(Enrichment_nlp7) | !is.na(Enrichment_anac032)) %>%
+  mutate(across(
+    starts_with("Enrichment_"),
+    ~ case_when(
+      is.na(.)           ~ "Not Enriched",
+      str_detect(., ";") ~ "Multiple",
+      TRUE               ~ as.character(.)
+    )
+  )) %>%
+  mutate(across(
+    starts_with("Enrichment_"),
+    ~ factor(., levels = c(celltype_levels, "Multiple", "Not Enriched")))) %>% 
+  count(Enrichment_wt, Enrichment_nlp7, Enrichment_anac032)
+
+ggplot(alluvial_data,
+       aes(axis1 = Enrichment_nlp7,
+           axis2 = Enrichment_wt,
+           axis3 = Enrichment_anac032,
+           y = n)) +
+  geom_alluvium(aes(fill = Enrichment_wt), alpha = 0.7, width = 1/4) +
+  geom_stratum(width = 1/8, fill = "gray95", color = "black") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 2.8) +
+  scale_x_discrete(
+    limits = c("Enrichment_nlp7", "Enrichment_wt", "Enrichment_anac032"),
+    labels = c("nlp7", "WT", "anac032"),
+    expand = c(0.05, 0.05)
+  ) +
+  scale_fill_manual(values = manual_colors)+
+  labs(
+    title = "Cell type enrichment of NLP7 targets across genotypes",
+    y     = "Number of genes",
+    fill  = "Cell type",
+    x     = "Genotype"
+  ) +
+  coord_cartesian(clip = "off") +
+  theme(legend.position = "right")
+
+# ggsave("alluvial_nlp7_targets_enrichment.svg", width = 6, height = 5)
+```
+
+## 3. Specific pathways
+
+```{r}
+alvarez20_dir_n <- c(alvarez20_dir, "AT4G24020")
+
+goi_nlp_targets <- goi %>% 
+  filter(GeneID %in% alvarez20_dir_n)
+```
+
+```{r}
+int_arab@meta.data <- int_arab@meta.data %>% 
+  dplyr::mutate(groups_1 = paste0(celltype_v1.1, "-", genotype,"-",nitrate))
+
+DotPlot(subset(int_arab, subset = celltype_v1.1 %in% c("Cortex", "Endodermis","Pericycle")),
+  features = goi_nlp_targets$GeneID,
+  cols = "RdBu",
+  group.by = "groups_1"
+) +
+  scale_x_discrete(labels = goi_nlp_targets$GeneName) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  ) 
+```
+
+
+```{r}
+celltype_geno_n_levels <- paste0(rep(celltype_levels, each = 6), "-", rep(c("nlp7", "Col0", "anac032"), each = 2), "-", c("1mM", "10mM"))
+Idents(int_arab) <- "groups_1"
+levels(int_arab) <- celltype_geno_n_levels
+
+DotPlot(int_arab,
+  features = goi_nlp_targets$GeneID,
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = goi_nlp_targets$GeneName) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  ) 
+```
+
+```{r}
+int_arab$genotype_N <- paste0(int_arab$genotype, "_", int_arab$nitrate)
+
+avg <- AverageExpression(int_arab, group.by = "genotype_N", return.seurat = TRUE, assay = "RNA", layer = "data")
+
+head(avg)
+```
+
+```{r}
+LayerData(avg, layer = "data", assay = "RNA")[goi_nlp_targets$GeneID,] %>% 
+  as.data.frame() %>%
+  rownames_to_column("GeneID") %>%
+  mutate(GeneName = goi_nlp_targets$GeneName) %>%
+  pivot_longer(cols = -c(GeneID, GeneName), names_to = "genotype_N", values_to = "expression") %>%
+  separate(genotype_N, into = c("genotype", "nitrate"), sep = "-") %>%
+  mutate(nitrate = factor(nitrate, levels = c("1mM", "10mM"))) %>%
+  ggplot(aes(x = genotype, y = expression, fill = nitrate)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = nitrate_colors) +
+  facet_wrap(~ GeneName, scales = "free_y") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+LayerData(avg, layer = "data", assay = "RNA")[goi_nlp_targets$GeneID,] %>% 
+  as.data.frame() %>%
+  rownames_to_column("GeneID") %>%
+  mutate(GeneName = goi_nlp_targets$GeneName) %>%
+  pivot_longer(cols = -c(GeneID, GeneName), names_to = "genotype_N", values_to = "expression") %>%
+  separate(genotype_N, into = c("genotype", "nitrate"), sep = "-") %>%
+  mutate(nitrate = factor(nitrate, levels = c("1mM", "10mM"))) %>%
+  ggplot(aes(x = nitrate, y = expression, fill = genotype)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ GeneName, scales = "free_y") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## 4. Cell-type DEGs in each genotype
+
+Do we observe similar cell-type-specific DEGs/GO terms in mutants?
+
+```{r}
+de_arab <- readxl::read_xlsx(paste0(results_dir, "DE_arab_v1.2.xlsx"), sheet = "Col0") 
+de_nlp7 <- readxl::read_xlsx(paste0(results_dir, "DE_arab_v1.2.xlsx"), sheet = "nlp7")
+de_anac032 <- readxl::read_xlsx(paste0(results_dir, "DE_arab_v1.2.xlsx"), sheet = "anac032")
+```
+
+### DEGs
+
+number of DEGs
+```{r}
+de_all <- list("Col0" = de_arab,
+               "nlp7" = de_nlp7,
+               "anac032" = de_anac032)
+de_all_stats <- do.call(rbind, 
+                  lapply(names(de_all),
+                         function(x) {
+                           df <- de_all[[x]] %>% 
+  filter(FM_threshold != "Not Sig",
+         celltype %in% celltype_levels_v1.1) %>% 
+  group_by(celltype, FM_threshold) %>% 
+  summarise(count = n(), .groups = 'drop') %>% 
+  mutate(celltype = factor(celltype, levels = celltype_levels_v1.1),
+         FM_threshold = factor(FM_threshold, levels = c("Up", "Down"))) 
+                           df$genotype = x
+                           return(df)
+                             
+                         }))
+```
+
+
+```{r, fig.width=7, fig.height=3.5}
+de_all_stats %>% 
+  ggplot(aes(x = celltype, y = count, fill = FM_threshold))+
+  geom_bar(stat = "identity")+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))+
+  labs(y = "Number of DEGs") +
+  facet_wrap(~genotype)
+
+# ggsave("mutant_degs.svg", width = 7, height = 3.5)
+```
+
+DEGs that are NLP7/TGA1/TGA4 targets
+
+```{r, fig.width=7, fig.height=3.5}
+nlp7_only <- setdiff(alvarez20_dir, c(tga1_targets, tga4_targets))
+tga_only <- unique(setdiff(c(tga1_targets, tga4_targets), alvarez20_dir))
+shared <- intersect(alvarez20_dir, unique(c(tga1_targets, tga4_targets)))
+
+de_all_stats <- do.call(rbind, 
+                  lapply(names(de_all),
+                         function(x) {
+                           df <- de_all[[x]] %>% 
+  mutate(category = case_when(
+    gene %in% nlp7_only ~ "NLP7_only",
+    gene %in% tga_only ~ "TGA_only",
+    gene %in% shared ~ "Shared",
+    TRUE ~ "Other"
+  )) %>% 
+  filter(celltype %in% celltype_levels_v1.1,
+         category != "Other",
+         FM_threshold != "Not Sig") %>% 
+  group_by(celltype,category) %>% 
+  summarise(count = n(), .groups = 'drop') %>% 
+  mutate(celltype = factor(celltype, levels = celltype_levels_v1.1),
+         category = factor(category, levels = c("NLP7_only","TGA_only", "Shared"))) 
+                           df$genotype = x
+                           return(df)
+                         }))
+
+de_all_stats %>% 
+  ggplot(aes(x = celltype, y = count, fill = category))+
+  geom_bar(stat = "identity")+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))+
+  labs(y = "Number of DEGs") +
+  facet_wrap(~genotype)
+
+# ggsave("nlp_tga_targets_in_DE.svg", width = 7, height = 3.5)
+```
+
+
+```{r}
+# Collapse DE cell types per gene for a given direction and genotype
+summarise_de_ct <- function(df, direction) {
+  df %>%
+    filter(FM_threshold == direction, celltype %in% celltype_levels_v1.1) %>%
+    group_by(gene) %>%
+    summarise(ct = if_else(n() > 1, "Multiple", first(celltype)), .groups = "drop")
+}
+
+build_alluvial_data <- function(direction) {
+  arab_ct    <- summarise_de_ct(de_arab,    direction) %>% rename(Col0    = ct)
+  nlp7_ct    <- summarise_de_ct(de_nlp7,    direction) %>% rename(nlp7    = ct)
+  anac032_ct <- summarise_de_ct(de_anac032, direction) %>% rename(anac032 = ct)
+
+  all_genes <- unique(c(arab_ct$gene, nlp7_ct$gene, anac032_ct$gene))
+
+  tibble(gene = all_genes) %>%
+    left_join(nlp7_ct,    by = "gene") %>%
+    left_join(arab_ct,    by = "gene") %>%
+    left_join(anac032_ct, by = "gene") %>%
+    replace_na(list(Col0 = "Not DE", nlp7 = "Not DE", anac032 = "Not DE")) %>%
+    count(nlp7, Col0, anac032)
+}
+
+alluvial_up   <- build_alluvial_data("Up")
+alluvial_down <- build_alluvial_data("Down")
+
+alluvial_up
+```
+
+```{r}
+ct_levels <- c(celltype_levels_v1.1, "Multiple", "Not DE")
+ct_colors <- setNames(
+  c(hue_pal()(length(celltype_levels_v1.1)+1), "gray88"),
+  ct_levels
+)
+
+make_ct_alluvial <- function(data, title) {
+  dat <- data %>%
+    mutate(across(c(nlp7, Col0, anac032),
+                  ~ factor(., levels = ct_levels)))
+
+  ggplot(dat, aes(axis1 = nlp7, axis2 = Col0, axis3 = anac032, y = n)) +
+    geom_alluvium(aes(fill = Col0), alpha = 0.7, width = 1/4) +
+    geom_stratum(width = 1/8, fill = "gray97", color = "black") +
+    geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 2.4) +
+    scale_x_discrete(
+      limits = c("nlp7", "Col0", "anac032"),
+      labels = c("nlp7", "Col0", "anac032"),
+      expand = c(0.08, 0.08)
+    ) +
+    scale_fill_manual(values = ct_colors, drop = FALSE) +
+    labs(title = title, y = "Number of genes", x = NULL, fill = "Cell type (Col0)") +
+    theme(legend.position  = "right",
+          legend.key.size  = unit(0.4, "cm"),
+          legend.text      = element_text(size = 7))
+}
+
+p_up   <- make_ct_alluvial(alluvial_up,   "Up-regulated DEGs across genotypes")
+p_down <- make_ct_alluvial(alluvial_down, "Down-regulated DEGs across genotypes")
+
+p_up
+p_down
+```
+
+
+```{r, fig.height=3.5, fig.width=3.5}
+
+de_list <- list()
+
+for (i in c("Cortex","Endodermis","Pericycle")){
+  sub_list <- list()
+  sub_list[["Col0"]] <- de_arab %>% 
+    filter(FM_threshold == "Up",
+           celltype == i) %>% 
+    pull(gene)
+  
+  sub_list[["nlp7"]] <- cor_nlp7 <- de_nlp7 %>% 
+    filter(FM_threshold == "Up",
+           celltype == i) %>% 
+    pull(gene)
+  
+  sub_list[["anac032"]] <- de_anac032 %>% 
+    filter(FM_threshold == "Up",
+           celltype == i) %>% 
+    pull(gene)
+  de_list[[i]] <- sub_list
+}
+```
+
+```{r, fig.height=6, fig.width=6}
+#FIXME: Error in plot.euler(eulerr::euler(de_list[["Cortex"]]), fill = venn_cols, :`fills$fill` must have length 1, n_sets, or n_subsets.
+p_cortex <- wrap_elements(
+  plot(
+    eulerr::euler(de_list[["Cortex"]]),
+    fill = venn_cols[1:3],
+    quantities = list(fontsize = 8),
+    labels = list(
+      labels   = c("Col0", "nlp7", "anac032"),
+      fontsize = 10,
+      font     = c(2, 4, 4)
+    ),
+    main = list(label = "Cortex", fontsize = 10)
+  )
+)
+
+p_endo <- wrap_elements(
+  plot(
+    eulerr::euler(de_list[["Endodermis"]]),
+    fill = venn_cols[1:3],
+    quantities = list(fontsize = 8),
+    labels = list(
+      labels   = c("Col0", "nlp7", "anac032"),
+      fontsize = 10,
+      font     = c(2, 4, 4)
+    ),
+    main = list(label = "Endodermis", fontsize = 10)
+  )
+)
+
+p_peri <- wrap_elements(
+  plot(
+    eulerr::euler(de_list[["Pericycle"]]),
+    fill = venn_cols[1:3],
+    quantities = list(fontsize = 8),
+    labels = list(
+      labels   = c("Col0", "nlp7", "anac032"),
+      fontsize = 10,
+      font     = c(2, 4, 4)
+    ),
+    main = list(label = "Pericycle", fontsize = 10)
+  )
+)
+
+p_cortex + p_endo + p_peri + 
+  plot_layout(ncol = 2) + 
+  plot_annotation(title = "Overlapping of DEGs in following cell types",
+                  tag_levels = "a", tag_prefix = "(", tag_suffix = ")")
+# ggsave("figs39_DEGs_mutants.svg", width = 6, height = 6)
+```
+
+fisher exact test:
+
+```{r}
+all_genes <- unique(unlist(de_list))
+n_all_genes <- length(allgenes_arab)
+
+# Perform tests for each cell type
+results <- map_df(
+  names(de_list),
+  ~ {
+    cell_type <- .x
+    col0_degs <- de_list[[cell_type]][["Col0"]]
+    nlp7_degs <- de_list[[cell_type]][["nlp7"]]
+    anac032_degs <- de_list[[cell_type]][["anac032"]]
+    
+    tibble(
+      cell_type = cell_type,
+      comparison = c("Col0 vs nlp7", "Col0 vs anac032"),
+      test_results = list(
+        fisher_overlap_test(col0_degs, nlp7_degs, allgenes_arab),
+        fisher_overlap_test(col0_degs, anac032_degs, allgenes_arab)
+      )
+    )  %>% 
+      unnest(test_results)
+  }
+)
+
+results
+```
+
+
+
+### GO enrichement of DEGs
+
+Up-regulated genes
+
+```{r}
+make_gene_clusters <- function(df, direction) {
+  purrr::map(
+    setNames(celltype_levels_v1.1, celltype_levels_v1.1),
+    ~ df %>%
+        dplyr::filter(FM_threshold == direction, celltype == .x) %>%
+        dplyr::pull(gene)
+  )
+}
+```
+
+
+```{r, fig.width=4, fig.height=6}
+options(enrichment_force_universe=FALSE)
+
+ego_cortex <- compareCluster(
+  geneCluster    = list("anac032" = make_gene_clusters(de_anac032, "Up")[["Cortex"]],
+                        "Col0" = make_gene_clusters(de_arab, "Up")[["Cortex"]],
+                        "nlp7" = make_gene_clusters(de_nlp7, "Up")[["Cortex"]]),
+  fun            = enrichGO,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = allgenes_arab
+)
+
+dotplot(ego_cortex, showCategory = 10) + 
+  ggtitle("Cortex") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+        axis.text.y = element_text(size = 5.5))
+
+```
+
+
+```{r, fig.width=4, fig.height=6}
+ego_endo <- compareCluster(
+  geneCluster    = list("anac032" = make_gene_clusters(de_anac032, "Up")[["Endodermis"]],
+                        "Col0" = make_gene_clusters(de_arab, "Up")[["Endodermis"]],
+                        "nlp7" = make_gene_clusters(de_nlp7, "Up")[["Endodermis"]]),
+  fun            = enrichGO,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = allgenes_arab
+)
+dotplot(ego_endo, showCategory = 10) + 
+  ggtitle("Endodermis") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+        axis.text.y = element_text(size = 5.5))
+
+
+```
+
+
+```{r, fig.width=4, fig.height=6}
+ego_pericycle <- compareCluster(
+  geneCluster    = list("anac032" = make_gene_clusters(de_anac032, "Up")[["Pericycle"]],
+                        "Col0" = make_gene_clusters(de_arab, "Up")[["Pericycle"]],
+                        "nlp7" = make_gene_clusters(de_nlp7, "Up")[["Pericycle"]]),
+  fun            = enrichGO,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = allgenes_arab
+)
+
+dotplot(ego_pericycle, showCategory = 10) + 
+  ggtitle("Pericycle") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+        axis.text.y = element_text(size = 5.5))
+
+
+```
+
+```{r}
+sessionInfo()
+```
+

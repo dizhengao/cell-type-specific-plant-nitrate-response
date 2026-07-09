@@ -1,0 +1,239 @@
+---
+title: '7. Calculation of conserved markers for each cell type'
+author: "ZD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE)
+```
+
+Aim:
+
+- Calculate conserved markers for each cell type
+
+Input:  
+
+Integrated, annotated and cytotrace scored Seurat object:
+- `arab_subpop_6.2.rds`
+
+Output:  
+
+- csv of conserved markers
+
+## 0. Load
+
+```{r, message=FALSE}
+# Load packages and functions
+suppressMessages({
+  library(Seurat)
+  library(knitr)
+  library(org.At.tair.db)
+  library(furrr) # for parallel processing
+  library(tidyverse)
+})
+plan(multicore, workers = 8)
+options(future.globals.maxSize = 50 * 1024^3)  # 50 GiB
+theme_set(theme_classic())
+
+# Set parameters
+saverds <- TRUE
+alpha <- 0.05
+padj_cutoff <- 0.05
+log2fc_cutoff <- 1
+venn_cols <- c("#ea7d90", "#bae3f4","#fabf01", "#82c785")
+anno_version <- "celltype_v1.1"
+results_dir <- "../../results/"
+
+# Define sample and cell type orders
+samples_order <- c("anac032_1mM_1", "anac032_1mM_2", "anac032_10mM_1", "anac032_10mM_2", "Col0_1mM_1", "Col0_1mM_2", "Col0_10mM_1", "Col0_10mM_2", "nlp7_1mM_2", "nlp7_10mM_1", "nlp7_10mM_2")
+celltype_levels <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Cortex", "Endodermis", "Pericycle", "Procambium", "Phloem", "Xylem")
+celltype_res <- c("Cortex_Res", "Endodermis_Res", "Pericycle_Res")
+
+int_arab <- readRDS(paste0(results_dir, "arab_subpop_6.2.rds"))
+DefaultAssay(int_arab) <- "RNA"
+Idents(int_arab) <-  anno_version
+levels(int_arab) <- celltype_levels
+```
+
+## 1. All samples
+```{r, eval=FALSE}
+future_map(celltype_levels, function(i) {
+  message("Running ", i)
+  
+  df <- FindConservedMarkers(
+    int_arab,
+    ident.1 = i,
+    grouping.var = "sample",
+    only.pos = FALSE,
+    verbose = FALSE
+  ) %>%
+    rownames_to_column("gene")
+  
+  write_csv(df, paste0(results_dir, "conserved_markers_celltype/all_samples-", i, ".csv"))
+})
+```
+
+
+Also calculate for Responsive sub-pops for cortex, endo and pericycle
+```{r}
+Idents(int_arab) <- "celltype_v1.3"
+future_map(celltype_res, function(i) {
+  message("Running ", i)
+  
+  df <- FindConservedMarkers(
+    int_arab,
+    ident.1 = i,
+    grouping.var = "sample",
+    only.pos = FALSE,
+    verbose = FALSE
+  ) %>%
+    rownames_to_column("gene")
+  
+  write_csv(df, paste0(results_dir, "conserved_markers_celltype/all_samples-", i, ".csv"))
+})
+```
+
+
+## 2. WT
+
+```{r, eval=FALSE}
+wt <- subset(int_arab, subset = genotype == "Col0")
+Idents(wt) <- anno_version
+levels(wt) <- celltype_levels
+
+future_map(celltype_levels, function(i) {
+  message("Running ", i)
+  df <- FindConservedMarkers(wt,
+    ident.1 = i,
+    grouping.var = "sample",
+    only.pos = FALSE,
+    verbose = FALSE
+  ) %>%
+    rownames_to_column(var = "gene") 
+  
+  write_csv(df, paste0(results_dir, "conserved_markers_celltype/wt_only-", i, ".csv"))
+})
+
+```
+
+Also calculate for Responsive sub-pops for cortex, endo and pericycle
+```{r}
+Idents(wt) <- "celltype_v1.3"
+future_map(celltype_res, function(i) {
+  message("Running ", i)
+  
+  df <- FindConservedMarkers(
+    wt,
+    ident.1 = i,
+    grouping.var = "sample",
+    only.pos = FALSE,
+    verbose = FALSE
+  ) %>%
+    rownames_to_column("gene")
+  
+  write_csv(df, paste0(results_dir, "conserved_markers_celltype/wt_only-", i, ".csv"))
+})
+```
+
+## 3. nlp7
+
+```{r}
+nlp7 <- subset(int_arab, subset = genotype == "nlp7")
+Idents(nlp7) <- anno_version
+levels(nlp7) <- celltype_levels
+
+future_map(celltype_levels, function(i) {
+  message("Running ", i)
+  df <- FindConservedMarkers(nlp7,
+    ident.1 = i,
+    grouping.var = "sample",
+    only.pos = FALSE,
+    verbose = FALSE
+  ) %>%
+    rownames_to_column(var = "gene") 
+  
+  write_csv(df, paste0(results_dir, "conserved_markers_celltype/nlp7_only-", i, ".csv"))
+})
+
+```
+
+Also calculate for Responsive sub-pops for cortex, endo and pericycle
+```{r}
+Idents(nlp7) <- "celltype_v1.3"
+future_map(celltype_res, function(i) {
+  message("Running ", i)
+  
+  df <- FindConservedMarkers(
+    nlp7,
+    ident.1 = i,
+    grouping.var = "sample",
+    only.pos = FALSE,
+    verbose = FALSE
+  ) %>%
+    rownames_to_column("gene")
+  
+  write_csv(df, paste0(results_dir, "conserved_markers_celltype/nlp7_only-", i, ".csv"))
+})
+```
+
+## 4. anac032
+
+```{r}
+anac032 <- subset(int_arab, subset = genotype == "anac032")
+Idents(anac032) <- anno_version
+levels(anac032) <- celltype_levels
+rm(int_arab)
+
+future_map(celltype_levels, function(i) {
+  message("Running ", i)
+  df <- FindConservedMarkers(anac032,
+    ident.1 = i,
+    grouping.var = "sample",
+    only.pos = FALSE,
+    verbose = FALSE
+  ) %>%
+    rownames_to_column(var = "gene") 
+  
+  write_csv(df, paste0(results_dir, "conserved_markers_celltype/anac032_only-", i, ".csv"))
+})
+
+```
+
+Also calculate for Responsive sub-pops for cortex, endo and pericycle
+```{r}
+Idents(anac032) <- "celltype_v1.3"
+future_map(celltype_res, function(i) {
+  message("Running ", i)
+  
+  df <- FindConservedMarkers(
+    anac032,
+    ident.1 = i,
+    grouping.var = "sample",
+    only.pos = FALSE,
+    verbose = FALSE
+  ) %>%
+    rownames_to_column("gene")
+  
+  write_csv(df, paste0(results_dir, "conserved_markers_celltype/anac032_only-", i, ".csv"))
+})
+```
+
+## sessionInfo
+
+```{r}
+sessionInfo()
+```
+

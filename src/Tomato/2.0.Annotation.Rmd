@@ -1,0 +1,694 @@
+---
+title: "2.0. Annotation of tomato sc dataset"
+author: "ZD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE, dpi = 150)
+setwd("/Users/wez23nor/Library/CloudStorage/OneDrive-NorwichBioscienceInstitutes/RNAseq-Analysis/All_2024/Github_Repo/src/Tomato")
+```
+
+
+```{r}
+suppressMessages({
+  library(Seurat)
+  library(patchwork)
+  library(plotly)
+  library(knitr)
+  library(RColorBrewer)
+  library(tidyverse)
+})
+source('../Functions.R')
+# use classic theme and set transparent background
+theme_set(
+  theme_classic() +
+  theme(
+    panel.background = element_rect(fill = "transparent", colour = NA),
+    plot.background = element_rect(fill = "transparent", colour = NA),
+    legend.background = element_rect(fill = "transparent", colour = NA),
+    legend.box.background = element_rect(fill = "transparent", colour = NA)
+  )
+)
+
+# Set parameters
+saverds <- TRUE
+alpha <- 0.05
+padj_cutoff <- 0.05
+log2fc_cutoff <- 1
+venn_cols <- c("#ea7d90", "#bae3f4","#fabf01", "#82c785")
+results_dir <- "../../results/"
+ref_dir <- "../../references/"
+saverds <- FALSE
+
+tom_samples <- c("Tomato_1mM_1", "Tomato_1mM_2", "Tomato_10mM_1", "Tomato_10mM_2")
+```
+
+## 1. Label transfer
+
+```{r, eval=FALSE}
+int_tom <- readRDS(paste0(results_dir, "int_tom_seurat_sl4-ext.rds"))
+alexcp <- readRDS(paste0(ref_dir,"int_combined_alexcp24.rds"))
+anchors <- FindTransferAnchors(reference = alexcp, query = int_tom, reference.reduction = "pca")
+predictions <- TransferData(anchorset = anchors, refdata = alexcp$celltype.alexcp24)
+int_tom <- AddMetaData(object = int_tom, metadata = predictions)
+int_tom@meta.data$celltype.alexcp <- int_tom@meta.data$predicted.id
+
+if (saverds) saveRDS(int_tom, file = paste0(results_dir, "tom_transfer.rds"))
+```
+
+```{r}
+int_tom <- readRDS(paste0(results_dir, "tom_transfer.rds"))
+```
+
+
+```{r, fig.height=4,fig.width=7.2}
+(DimPlot(int_tom, label = TRUE, label.box = TRUE, repel = TRUE,label.size = 4,alpha = 0.8) + NoLegend())+
+    (DimPlot(int_tom, group.by = "celltype.alexcp", label = T, label.box = T, repel = T) + NoLegend())
+```
+
+```{r, fig.width=9, fig.height=4}
+meta <- int_tom@meta.data %>%
+    as.data.frame() %>%
+    select(seurat_clusters, ,celltype.alexcp)
+
+p1 <- ggplot(meta, aes(fill = celltype.alexcp, x = seurat_clusters)) + geom_bar() + 
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+
+p2 <- ggplot(meta, aes(fill = celltype.alexcp, x = seurat_clusters)) + 
+  geom_bar(position = "fill") +
+  ylab("Percentage") + 
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1)) +
+  labs(title = "Label Transfer")
+
+p1 + p2 + plot_layout(guides = "collect")
+```
+
+```{r}
+ggplotly(p2)
+```
+
+### MapQuery
+
+Use MapQuery to check where clusters 5 and 15 are mapped in AlexCP24 dataset.
+
+```{r}
+if (!exists("alexcp")) alexcp <- readRDS(paste0(ref_dir,"int_combined_alexcp24.rds"))
+alexcp <- RunUMAP(alexcp, dims = 1:50, return.model = TRUE)
+if (!exists("anchors")) anchors <- FindTransferAnchors(reference = alexcp, query = int_tom, reference.reduction = "pca")
+int_tom.query <- MapQuery(anchorset = anchors, reference = alexcp, query = int_tom,refdata = list(seurat_clusters_alexcp = "seurat_clusters",celltype.alexcp24.query = "celltype.alexcp24"), reduction.model = "umap")
+```
+
+```{r, fig.width=8.5, fig.height=4}
+DimPlot(alexcp, reduction = "umap", group.by = "celltype.alexcp24") +
+     (DimPlot(int_tom.query, reduction = "ref.umap", cells.highlight = list("5" = WhichCells(int_tom.query, idents = "5"), "15"= WhichCells(int_tom.query, idents = "15")), cols.highlight = c("red", "blue"), sizes.highlight = 0.5) + ggtitle("Clusters 5 and 15 highlighted\non AlexCP UMAP"))
+```
+
+```{r}
+rm(int_tom.query)
+rm(alexcp)
+```
+
+## 2. Find markers
+Use the `FindAllMarkers` function to identify markers in each cluster. Note using `FindConservedMarkers(grouping.var = nitrate)` will find markers for each cluster in each condition, and take intersections of the markers across conditions. I imagine this will be more stringent. As we do not expect cell types to change between nitrate conditions, I will just use `FindAllMarkers` as below.
+
+```{r, eval=FALSE}
+Idents(int_tom) <- "seurat_clusters" 
+DefaultAssay(int_tom) <- "RNA"
+
+tom_markers <- FindAllMarkers(int_tom, only.pos = FALSE) # get both up and down genes
+tom_markers %>%
+  group_by(cluster) %>%
+  dplyr::filter((avg_log2FC > 0.25) & (pct.1 > 0.1)) %>% 
+  head()
+
+# save markers
+writexl::write_xlsx(tom_markers, path = paste0(results_dir, "tom_markers.xlsx"))
+```
+
+If running FindAllMarkers using SCTransformed values (data slot is used there), `PrepSCTFindMarkers` has to be run first to ensure that the fixed value is set properly. See: https://satijalab.org/seurat/archive/v4.3/sctransform_v2_vignette and https://github.com/satijalab/seurat/issues/5738#issuecomment-1169220886. 
+```{r}
+# DefaultAssay(int_tom) <- "SCT"
+# int_tom <- PrepSCTFindMarkers(int_tom)
+# 
+# tom_markers <- FindAllMarkers(int_tom, assay = "SCT", only.pos = FALSE) 
+# tom_markers %>%
+#   group_by(cluster) %>%
+#   dplyr::filter((avg_log2FC > 0.25) & (pct.1 > 0.1)) %>% 
+#   head()
+```
+
+Adding cell type information, based on markers described in Kajala2021 TableS1.
+
+```{r}
+Kajala2021 <- readxl::read_excel(paste0(ref_dir,'Markers_Curated.xlsx'), sheet = "kajala2021_ST1") %>% 
+  pivot_longer(cols = everything(), names_to = "CellType", values_to = "GeneID_V4") %>% 
+  dplyr::filter(!is.na(GeneID_V4))
+
+# number of markers for each cell type
+Kajala2021  %>%
+  group_by(CellType) %>%
+  summarise(n = n(), .groups = "drop") 
+```
+```{r}
+ggvenn::ggvenn(
+  list(
+    "exodermis" = Kajala2021$GeneID_V4[Kajala2021$CellType == "exodermis"],
+    "general_cortex" = Kajala2021$GeneID_V4[Kajala2021$CellType == "general_cortex"],
+    "inner_cortex" = Kajala2021$GeneID_V4[Kajala2021$CellType == "inner_cortex"]
+  ),
+  fill_color = venn_cols,
+  show_percentage = FALSE
+)
+```
+
+As it turns out that general_cortex is a bit of a mix of exodermis and inner cortex, I will just use the exodermis and inner_cortex markers for downstream analysis.
+
+```{r}
+celltype_long <- Kajala2021  %>%
+  filter(CellType != "general_cortex") %>%
+  group_by(GeneID_V4) %>%
+  summarise(CellTypes = paste(unique(CellType), collapse = ","), .groups = "drop") 
+
+```
+
+
+## Annotations by marker expressions
+
+Add cell type information to cluster markers, I will just focus on positive markers for annotation purposes.
+```{r}
+if (!exists("tom_markers")) tom_markers <- readxl::read_xlsx(path = paste0(results_dir, "tom_markers.xlsx")) %>% 
+  dplyr::mutate(cluster = factor(cluster, levels = sort(as.numeric(unique(cluster)))))
+
+tom_markers_celltype <- tom_markers %>% 
+  dplyr::filter(p_val_adj < padj_cutoff, avg_log2FC > log2fc_cutoff) %>%  
+  left_join(celltype_long, by = c('gene' = 'GeneID_V4'))
+
+head(tom_markers_celltype)
+```
+
+### all markers
+
+plot how many markers are associated with known cell type for each cluster
+```{r barplot, fig.width=6.5, fig.height=4.5}
+# 1. Clean and count how many cell types are annotated for each gene
+tom_markers_celltype <- tom_markers_celltype %>%
+  dplyr::mutate(
+    Num_CellTypes = case_when(
+      is.na(CellTypes) ~ 0L,
+      TRUE ~ str_count(CellTypes, ",") + 1L
+    )
+  )
+
+# 2. Summarise the count of genes by cluster and number of known cell types
+marker_summary <- tom_markers_celltype %>%
+  group_by(cluster, Num_CellTypes) %>%
+  summarise(n_genes = n(), .groups = "drop")
+
+# 3. Plot
+ggplot(marker_summary, aes(x = cluster, y = n_genes, fill = factor(Num_CellTypes))) +
+  geom_col() +
+  labs(
+    x = "Cluster",
+    y = "Number of significant markers",
+    fill = "# Cell types\nannotated",
+    title = "Cluster marker (positive only) count by known cell-type expression"
+  ) +
+  theme(axis.text.x = element_text(angle = 90, size = 8, vjust = 0.5, hjust = 1))
+  
+```
+
+number or percentage of annotations per cell type for each cluster,
+```{r}
+# Unnest CellTypes to one row per gene–celltype–cluster combo
+celltype_expanded <- tom_markers_celltype %>%
+  filter(!is.na(CellTypes)) %>%
+  separate_rows(CellTypes, sep = ",") %>%
+  mutate(CellTypes = stringr::str_trim(CellTypes))  # remove whitespace
+
+# Count occurrences of each CellType per cluster
+celltype_counts <- celltype_expanded %>%
+  group_by(cluster, CellTypes) %>%
+  summarise(n = n(), .groups = "drop")
+
+# Normalize to % within cluster
+celltype_percent <- celltype_counts %>%
+  group_by(cluster) %>%
+  mutate(percent = 100 * n / sum(n))
+```
+
+```{r, fig.width=7.5, fig.height=4}
+p3 <- ggplot(celltype_counts, aes(x = factor(cluster), y = n, fill = CellTypes)) +
+  geom_col() +
+  labs(x = "Cluster", y = "Marker genes (count)", fill = "Cell type") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+p4 <- ggplot(celltype_percent, aes(x = factor(cluster), y = percent, fill = CellTypes)) +
+  geom_col(position = "fill") +
+  labs(x = "Cluster", 
+       y = "Proportion of annotated markers", 
+       fill = "Cell type",
+       title = "All Markers with known cell types") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+
+p3 + p4 + plot_layout(guide = "collect") + plot_annotation(title = "All cluster markers")
+```
+
+```{r, fig.width=7.5, fig.height=4}
+p3 <- ggplot(celltype_counts, aes(x = factor(cluster), y = n, fill = CellTypes)) +
+  geom_col() +
+  labs(x = "Cluster", y = "Marker genes (count)", fill = "Cell type") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+p4 <- ggplot(celltype_percent, aes(x = factor(cluster), y = percent, fill = CellTypes)) +
+  geom_col(position = "fill") +
+  labs(x = "Cluster", 
+       y = "Proportion of annotated markers", 
+       fill = "Cell type",
+       title = "All Markers with known cell types") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+
+p3 + p4 + plot_layout(guide = "collect") + plot_annotation(title = "All cluster markers")
+```
+
+
+```{r}
+ggplotly(p4)
+```
+
+### top n markers
+
+```{r}
+n <-  50
+
+celltype_expanded <- tom_markers_celltype %>%
+  group_by(cluster) %>%
+  arrange(p_val_adj, desc(avg_log2FC)) %>%  
+  slice_head(n = n) %>%          
+  ungroup() %>% 
+  separate_rows(CellTypes, sep = ",") %>%
+  mutate(CellTypes = stringr::str_trim(CellTypes))  # remove whitespace
+
+celltype_counts <- celltype_expanded %>%
+  group_by(cluster, CellTypes) %>%
+  summarise(n = n(), .groups = "drop")
+
+celltype_percent <- celltype_counts %>%
+  group_by(cluster) %>%
+  mutate(percent = 100 * n / sum(n))
+
+```
+
+```{r, fig.width=7.5, fig.height=4}
+p5 <- ggplot(celltype_counts, aes(x = factor(cluster), y = n, fill = CellTypes)) +
+  geom_col() +
+  labs(x = "Cluster", y = "Marker genes (count)", fill = "Cell type") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+p6 <- ggplot(celltype_percent, aes(x = factor(cluster), y = percent, fill = CellTypes)) +
+  geom_col(position = "fill") +
+  labs(x = "Cluster", y = "Proportion of markers", fill = "Cell type",
+       title = "Top Markers") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+
+p5 + p6 + plot_layout(guide = "collect") + plot_annotation(title = paste0("Top ", n,  " markers"))
+```
+
+
+```{r}
+ggplotly(p6)
+```
+
+### top n markers with known expression patterns
+
+```{r}
+n <-  50
+
+# here we only look at genes with known expression patterns
+celltype_expanded <- tom_markers_celltype %>%
+  filter(!is.na(CellTypes)) %>% 
+  group_by(cluster) %>%
+  arrange(p_val_adj, desc(avg_log2FC)) %>%  
+  slice_head(n = n) %>%          
+  ungroup() %>% 
+  separate_rows(CellTypes, sep = ",") %>%
+  mutate(CellTypes = stringr::str_trim(CellTypes))  # remove whitespace
+
+celltype_counts <- celltype_expanded %>%
+  group_by(cluster, CellTypes) %>%
+  summarise(n = n(), .groups = "drop")
+
+celltype_percent <- celltype_counts %>%
+  group_by(cluster) %>%
+  mutate(percent = 100 * n / sum(n))
+
+```
+
+```{r, fig.width=7.5, fig.height=4}
+p7 <- ggplot(celltype_counts, aes(x = factor(cluster), y = n, fill = CellTypes)) +
+  geom_col() +
+  labs(x = "Cluster", y = "Marker genes (count)", fill = "Cell type") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+p8 <- ggplot(celltype_percent, aes(x = factor(cluster), y = percent, fill = CellTypes)) +
+  geom_col(position = "fill") +
+  labs(x = "Cluster", y = "Proportion of annotated markers", fill = "Cell type",
+       title =  "Top Markers with known cell types") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+
+p7 + p8 + plot_layout(guide = "collect") + plot_annotation(title = paste0("Top ", n,  " markers with spatial information"))
+```
+
+
+```{r}
+ggplotly(p8)
+```
+
+## 3. Summary and Annotate
+
+### Summary of annotations by label transfer and marker gene expression.
+
+```{r, fig.width=12, fig.height=10}
+p2 + p4 + p6 + p8 + plot_layout(ncol = 2) +
+  plot_annotation(title = "Summary of cell type annotations by methods")
+```
+
+First, annotate clusters with high confidence based on both label transfer and marker gene expression.
+
+```{r, fig.width=8.5, fig.height=4.5}
+Idents(int_tom) <- "seurat_clusters"
+int_tom <- RenameIdents(int_tom,
+                        "0" = "Atrichoblast",
+                        "1" = "Atrichoblast",
+                        "2" = "Atrichoblast", 
+                        "3" = "Atrichoblast",
+                        "4" = "Phloem&Procamb",
+                        "5" = "Exodermis", 
+                        "6" = "Trichoblast",
+                        "7" = "Trichoblast",
+                        "8" = "Atrichoblast", 
+                        "9" = "Meristematic",
+                        "10" = "Phloem&Procamb",
+                        "11" = "Meristematic",
+                        "12" = "Meristematic",
+                        "13" = "Meristematic",
+                        "14" = "Meristematic",
+                        "15" = "Exodermis/Cortex", 
+                        "17" = "Atrichoblast",
+                        "18" = "Cortex",
+                        "19" = "Root Cap",
+                        "20" = "Atrichoblast",
+                        "21" = "Xylem",
+                        "22" = "Cortex",
+                        "23" = "Pericycle", 
+                        "24" = "Endodermis",
+                        "25" = "Atrichoblast",
+                        "28" = "Phloem&Procamb"
+                         )
+
+int_tom@meta.data$celltype_v1.0 <- Idents(int_tom)
+
+(DimPlot(int_tom,label = T,label.box = T,repel = T) + NoLegend()) +
+  (DimPlot(int_tom, group.by = "seurat_clusters", label = T, label.box = T,repel = T) + NoLegend())
+
+```
+
+### Other clusters:
+
+#### Exodermis clusters 5 and 15
+
+Cluster 5 is consistently annotated as exodermis as per label transfer results and top cluster markers. 
+
+Cluster 15:
+
+- Label transfer and MapQuery results suggest cluster 15 to be cortex. 
+- Cluster markers (total) show more exodermis than inner_cortex markers. 
+- Known exodermis markers (canto-pastor2024 Fig2) which are mostly expressed in mature exodermis are expressed in cluster 15. So cluster 15 is annotated as exodermis.
+
+```{r, fig.width=4, fig.height=6}
+curated_markers <- readxl::read_excel(paste0(ref_dir,"Markers_Curated.xlsx"), sheet = "Tomato") %>%
+    rownames_to_column(var = "Number") %>%
+    dplyr::mutate(Number = as.numeric(Number))
+
+DotPlot(int_tom, group.by = "seurat_clusters", features = curated_markers$GeneID[curated_markers$CellType == "Exodermis"]) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+int_tom <- RenameIdents(int_tom,
+                        "Exodermis/Cortex" = "Exodermis"
+                         )
+```
+
+#### cluster 16
+
+Label transfer prediction is mostly consisted of Phloem/Procamb, top markers are mostly exodermis. 
+
+```{r}
+#cluster 16
+tom_markers_celltype %>% dplyr::filter(cluster == 16 & !is.na(CellTypes)) %>% 
+  arrange(p_val_adj, desc(avg_log2FC)) %>% 
+  dplyr::select(avg_log2FC, p_val_adj, gene, CellTypes, pct.1, pct.2) 
+```
+
+CAPSP1-3, which are known to be enriched in endodermis, are expressed in main endodermis clsuter (24) as well as 16.
+(Manzano2024, SlCASP1 (Solyc06g074230) is expressed primarily in the endodermis with some expression in inner cortical and exodermal cells, SlCASP2 (Solyc10g083250) is primarily expressed in the endodermis, and SlCASP3 (Solyc09g010200) is expressed in the endodermis, cortex and exodermis (Extended Data Fig. 3e))
+
+```{r}
+gene_set <- c("Solyc06g074230","Solyc10g083250","Solyc09g010200")
+gene_labels <- c("SlCASP1","SlCASP2","SlCASP3")
+DotPlot(int_tom,  group.by = "seurat_clusters", features = gene_set) +
+  scale_color_distiller(palette = 'RdYlBu') +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+         size = guide_legend(title = "Per. Exp.")) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)) +
+  scale_x_discrete(labels = gene_labels)
+```
+
+However, some other Endodermis markers are only expressed in the main endodermis cluster (24) but not in cluster 16:
+
+- Solyc03g112680 (SlSGN3b), Solyc05g007230 (SlSGN3a), and Solyc12g089360 (SlPER64a), tomato homologs of a receptor kinase AtSGN3 which controls the correct localization of CS in the endodermis of Arabidopsis, were shown to express in endodermis (https://www.frontiersin.org/journals/plant-science/articles/10.3389/fpls.2018.00832/full, Fig3).
+- SlMYB36a a tomato homolog of AtMYB36 which directly control many CS catalyzing enzymes, was also specifically expressed in the tomato endodermis (same paper, Fig4).
+
+```{r}
+gene_set <- c("Solyc04g077260","Solyc02g092370","Solyc03g112680","Solyc05g007230","Solyc12g089360")
+gene_labels <- c("SlMYB36a","SlSHRa","SlSGN3b","SlSGN3a","SlPER64a")
+DotPlot(int_tom, group.by = "seurat_clusters", features = gene_set) +
+  scale_color_distiller(palette = 'RdYlBu') +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+         size = guide_legend(title = "Per. Exp.")) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)) +
+  scale_x_discrete(labels = gene_labels)
+```
+
+Cluster 16 is annotated as endodermis due to high expression of CASP genes, but possibility of it being exodermis cannot be ruled out.
+
+```{r}
+int_tom <- RenameIdents(int_tom, "16" = "Endodermis")
+```
+
+#### Cluster 26
+
+Label transfer predictions consist of Trichoblast and Meristematic. Cluster markers are mostly epidermis.
+
+```{r}
+#cluster 26
+tom_markers_celltype %>% dplyr::filter(cluster == 26 & !is.na(CellTypes)) %>% 
+  arrange(p_val_adj, desc(avg_log2FC)) %>% 
+  dplyr::select(avg_log2FC, p_val_adj, gene, CellTypes, pct.1, pct.2) 
+```
+
+```{r}
+int_tom <- RenameIdents(int_tom, "26" = "Trichoblast")
+```
+
+#### Cluster 27
+
+Label transfer predictions consist of Atrichoblast and Meristematic. Only one marker with known expression pattern, which is a QC marker.
+
+```{r}
+#cluster 27
+tom_markers_celltype %>% dplyr::filter(cluster == 27 & !is.na(CellTypes)) %>% 
+  arrange(p_val_adj, desc(avg_log2FC)) %>% 
+  dplyr::select(avg_log2FC, p_val_adj, gene, CellTypes, pct.1, pct.2) 
+```
+
+```{r}
+int_tom <- RenameIdents(int_tom, "27" = "Meristematic")
+```
+
+#### save and set levels
+
+ 
+```{r, fig.width=8.5, fig.height=4.5}
+celltype_levels <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Exodermis",
+    "Cortex", "Endodermis", "Pericycle", "Phloem&Procamb", "Xylem")
+
+int_tom@meta.data$celltype_v1.0 <- factor(Idents(int_tom), levels = celltype_levels)
+levels(int_tom) <- celltype_levels
+
+(DimPlot(int_tom,label = T,label.box = T,repel = T) + NoLegend()) +
+  (DimPlot(int_tom, group.by = "seurat_clusters", label = T, label.box = T,repel = T) + NoLegend())
+
+```
+
+## 4. Marker gene validation
+
+```{r, fig.width=7.2, fig.height=4}
+curated_markers <- readxl::read_excel(paste0(ref_dir, 'Markers_Curated.xlsx'),sheet = 'Tomato') %>%
+  filter(Include == "Y") %>% 
+  rownames_to_column(var = "Number") %>% 
+  dplyr::mutate(Number = as.numeric(Number)) 
+
+#add delimiter to separate cell types
+celltype_delimiter <- c()
+for (i in unique(curated_markers$CellType)){
+  celltype_delimiter <- c(celltype_delimiter,
+                          0.5+ as.numeric(max(curated_markers$Number[curated_markers$CellType == i])))
+}
+
+DefaultAssay(int_tom) <- "RNA"
+Idents(int_tom) <- "celltype_v1.0"
+DotPlot(object = int_tom,features = curated_markers$GeneID) +
+    scale_color_distiller(palette = 'RdYlBu') +
+    guides(color = guide_colorbar(title = "Avg. Exp."),
+           size = guide_legend(title = "Per. Exp.")) +
+  scale_x_discrete(labels = curated_markers$GeneName) +
+  labs(x = "", y = "", title = "Expression of curated marker genes") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 10),
+          axis.text.y = element_text(size = 10),
+          legend.text = element_text(size = 10)) +
+  geom_vline(xintercept = celltype_delimiter, linetype = 3) 
+
+```
+
+Save the annotation
+```{r}
+if (saverds) saveRDS(int_tom, file = paste0(results_dir,"tom_annotated_2.0.rds"))
+```
+
+3D UMAP
+```{r}
+library(Seurat.utils)
+#Note that reductions have to be calculated again to plot 3D UMAP. Note that this was not saved into the rds file
+seurat_obj <- SetupReductionsNtoKdimensions(int_tom, nPCs = 30)
+plot3D.umap(seurat_obj, category = "celltype_v1.0")
+```
+
+## 5. Changes in cell type populations
+
+### cell type distribution
+```{r}
+#make a pie chart of cell type distribution
+celltype_dist <- int_tom@meta.data %>% 
+  group_by(celltype_v1.0) %>%
+  summarise(n = n()) 
+
+pie(celltype_dist$n, labels = celltype_dist$celltype_v1.0, main = "Cell type distribution in all samples")
+```
+
+
+
+```{r, fig.width=4, fig.height=4.5}
+celltype_dist %>% 
+  dplyr::mutate(prop = n/sum(n)*100,
+                celltype_v1.0 = factor(celltype_v1.0, levels = celltype_levels)) %>%
+  ggplot(aes(x = celltype_v1.0, y = prop)) +
+  geom_text(aes(label = n), vjust = -0.3, size = 3.5) +  # add numbers above bars
+  geom_bar(stat = "identity", color = "red", fill = "white") +
+  ylab("Percentage %") +
+  theme(legend.position = "top",
+        axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1)) +
+  ggtitle("Cell type distribution among all samples") 
+
+```
+
+
+```{r, fig.height=3.5, fig.width=4}
+celltype_dist <- int_tom@meta.data %>%
+  group_by(celltype_v1.0, nitrate) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(nitrate) %>%
+  mutate(
+    prop = n / sum(n) * 100,
+    celltype_v1.0 = factor(celltype_v1.0, levels = celltype_levels),
+    nitrate = factor(nitrate, levels = c("1mM", "10mM"))
+  )
+
+celltype_dist %>%
+  ggplot(aes(x = celltype_v1.0, y = prop, fill = nitrate)) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.9)
+  ) +
+  ylab("Percentage") +
+  xlab("") +
+  coord_flip() +
+  theme(legend.position = "top") +
+  ggtitle("Cell type distribution")
+
+```
+
+### Changes in populations - fold changes
+Fold changes of cell types at 10/1mM. The value makes more sense but the plot is less readable.
+```{r}
+stats <- int_tom@meta.data %>% 
+  group_by(celltype_v1.0,nitrate) %>% 
+  summarise(n = n(), .groups = 'drop') %>% 
+  pivot_wider(names_from = 'nitrate', values_from = 'n') %>% 
+  mutate(Per_1mM = `1mM` / sum(`1mM`),
+         Per_10mM = `10mM` / sum(`10mM`),
+         FC = Per_10mM / Per_1mM,
+         log2FC = log2(FC)) %>% 
+  mutate(celltype_v1.0 = factor(celltype_v1.0, levels = celltype_levels))
+
+stats
+```
+
+
+```{r}
+stats %>% 
+  ggplot(aes(x = celltype_v1.0, y = FC)) +
+  geom_bar(stat = "identity", fill = '#F8766D') +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 90)) +
+  ylim(0,1.7) +
+  ylab("Ratio (10mM/1mM)") +
+  xlab("Cell Types") +
+  geom_hline(yintercept = 1,linetype = 'dotted', col = 'red') +
+  theme(legend.position = "top")
+
+```
+
+Take log transformation, so that negative represents more cells in LH, and positivie means more cells in HN.
+
+Note that the number of cells in each cell type is small, so I wouldn't read too much into these.
+```{r, fig.width=3.5, fig.height=5}
+p1 <- stats %>% 
+  ggplot(aes(x = log2FC, y = fct_reorder(celltype_v1.0,log2FC))) +
+  geom_col(fill = ifelse(stats$log2FC > 0, "#00BFC4", "#F8766D"))+
+  theme_classic() +
+  labs(y = "",title = "") 
+
+p2 <- stats %>% 
+  ggplot(aes(x = log2FC, y = celltype_v1.0)) +
+  geom_col(fill = ifelse(stats$log2FC > 0, "#00BFC4", "#F8766D"))+
+  theme_classic() +
+  labs(y = "",title = "") 
+
+p1 / p2+plot_annotation(title = "Changes in cell type abundance\nHigh vs Low nitrate (Log2 scale)")
+```
+
+

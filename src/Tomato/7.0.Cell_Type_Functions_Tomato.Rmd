@@ -1,0 +1,1737 @@
+---
+title: '7. Cell type functions'
+author: "ZD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE, dpi = 300)
+setwd("/Users/zd250/Library/CloudStorage/GoogleDrive-zd250@cam.ac.uk/My Drive/RNAseq-Analysis/All_2024/Github_Repo/src/Tomato")
+```
+
+
+Input: 
+
+Integrated, annotated and cytotrace scored Seurat object:
+- `int_tom_subpop_6.0.rds`
+
+## 0. Load
+
+```{r, message=FALSE}
+# Load packages and functions
+suppressMessages({
+  library(patchwork)
+  library(DESeq2)
+  library(knitr)
+  library(Seurat)
+  library(pheatmap)
+  library(UpSetR)
+  library(grid)
+  library(cowplot)
+  library(clusterProfiler)
+  library(RColorBrewer)
+  library(ggvenn)
+  library(org.At.tair.db)
+  library(tidyverse)
+})
+
+source('../Functions.R')
+source("../Utilities.R")
+
+int_tom <- readRDS(paste0(results_dir, "int_tom_subpop_6.0.rds"))
+
+DefaultAssay(int_tom) <- "RNA"
+Idents(int_tom) <-  "celltype_v1.0"
+levels(int_tom) <- celltype_levels_sl
+```
+
+
+```{r}
+de_celltype_list <- de_geno_list[["Tomato"]]  
+
+lfc_all <- map_dfr(celltype_levels_sl, function(celltype) {
+    df <- de_celltype_list[[celltype]]
+
+    df %>%
+        dplyr::select(gene, FM_lfc, FM_padj) %>%
+        dplyr::mutate(celltype = celltype) %>%
+        dplyr::mutate(sig_label = case_when(FM_padj < 0.001 ~ "***", FM_padj < 0.01 ~
+            "**", FM_padj < 0.05 ~ "*", TRUE ~ ""))
+})
+```
+
+## 1. Expressions of N-related genes/pathways (using At homologs)
+
+### At genes
+As comparison, let's re-plot At genes as well
+```{r}
+if (!exists("wt")) {
+  int_arab <- readRDS(paste0(results_dir, "arab_subpop_6.2.rds"))
+  wt <- subset(int_arab, subset = genotype == "Col0")
+  rm(int_arab)
+}
+wt <- AddModuleScore(wt, features = list(nxt_root), name = "nxt_root")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir), name = "NLP7_dir_targets_Alvarez20", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir_up), name = "NLP7_dir_targets_up_Alvarez20", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_dir_down), name = "NLP7_dir_targets_down_Alvarez20", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga1_targets), name = "TGA1_targets_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga1_targets_up), name = "TGA1_targets_up_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga1_targets_down), name = "TGA1_targets_down_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga4_targets), name = "TGA4_targets_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga4_targets_up), name = "TGA4_targets_up_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga4_targets_down), name = "TGA4_targets_down_Brooks19", assay = "RNA")
+
+wt <- AddModuleScore(wt, features = list(autophagy), name = "Autophagy", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(transporter), name = "N_Transporter", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(lignin), name = "Lignin_Biosys", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(suberin), name = "Suberin_Biosys", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(lrd), name = "LR_Dev", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(aa$GeneID), name = "AA_Metabolism", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(n_assimilation$GeneID), name = "N_Assimilation", assay = "RNA")
+
+wt <- AddModuleScore(wt, features = list(at_n_res_sig_up), name = "N_Res_Up", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(at_n_res_sig_down), name = "N_Res_Down", assay = "RNA")
+```
+
+```{r, fig.width=5.5,fig.height=8}
+Idents(wt) <- "celltype_v1.1"
+p1_at <- DotPlot(wt,
+  features = c("Autophagy1","N_Transporter1","Lignin_Biosys1","Suberin_Biosys1","LR_Dev1","AA_Metabolism1","N_Assimilation1"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("Autophagy", "N_Transporter","Lignin_Biosys","Suberin_Biosys","LR_Dev","AA_Metabolism","N_Assimilation")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  ggtitle("Avg. Exp. of Sl homologs of At genes in N-related pathways")
+
+p2_at <- DotPlot(wt,
+  features = c("N_Res_Up1","N_Res_Down1","AT1G64530", "AT4G24020","NLP7_dir_targets_up_Alvarez201","NLP7_dir_targets_down_Alvarez201"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("At N_DEGs_Up","At N_DEGs_Down", "AtNLP6","AtNLP7","AtNLP7 Target_Up","AtNLP7 Target_Down")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp."))
+
+```
+
+```{r, fig.width=8,fig.height=5.5}
+p1_at+p2_at
+# ggsave("./tmp/DotPlots_at.svg", width = 8, height = 5.5)
+```
+
+
+### EnsemblPlant
+
+Get tomato homologs for above gene sets (EnsemblPlant)
+```{r}
+# ── nxt ───────────────────────────────────────────────────────────────────────
+nxt_root_sl            <- get_sl_homologs(nxt_root)
+
+# ── Alvarez 2020 direct targets ───────────────────────────────────────────────
+alvarez20_dir_sl       <- get_sl_homologs(alvarez20_dir)
+alvarez20_dir_up_sl    <- get_sl_homologs(alvarez20_dir_up)
+alvarez20_dir_down_sl  <- get_sl_homologs(alvarez20_dir_down)
+alvarez20_dir_n_sl     <- get_sl_homologs(alvarez20_dir_n)
+alvarez20_dir_c1_up_sl <- get_sl_homologs(alvarez20_dir_c1_up)
+alvarez20_dir_c1_down_sl <- get_sl_homologs(alvarez20_dir_c1_down)
+alvarez20_dir_c2_up_sl <- get_sl_homologs(alvarez20_dir_c2_up)
+alvarez20_dir_c2_down_sl <- get_sl_homologs(alvarez20_dir_c2_down)
+alvarez20_dir_c3_up_sl <- get_sl_homologs(alvarez20_dir_c3_up)
+alvarez20_dir_c3_down_sl <- get_sl_homologs(alvarez20_dir_c3_down)
+
+# ── Alvarez 2020 indirect targets ─────────────────────────────────────────────
+alvarez20_indir_sl     <- get_sl_homologs(alvarez20_indir)
+alvarez20_indir_up_sl  <- get_sl_homologs(alvarez20_indir_up)
+alvarez20_indir_down_sl <- get_sl_homologs(alvarez20_indir_down)
+
+# ── Marchive 2013 ─────────────────────────────────────────────────────────────
+marchive13_sl          <- get_sl_homologs(marchive13)
+
+# ── TGA1 targets ──────────────────────────────────────────────────────────────
+tga1_targets_sl        <- get_sl_homologs(tga1_targets)
+tga1_targets_up_sl     <- get_sl_homologs(tga1_targets_up)
+tga1_targets_down_sl   <- get_sl_homologs(tga1_targets_down)
+
+# ── TGA4 targets ──────────────────────────────────────────────────────────────
+tga4_targets_sl        <- get_sl_homologs(tga4_targets)
+tga4_targets_up_sl     <- get_sl_homologs(tga4_targets_up)
+tga4_targets_down_sl   <- get_sl_homologs(tga4_targets_down)
+
+# ── pathways of interest ──────────────────────────────────────────────────────
+autophagy_sl <- get_sl_homologs(autophagy)
+transporter_sl <- get_sl_homologs(transporter)
+lignin_sl <- get_sl_homologs(lignin)
+suberin_sl <- get_sl_homologs(suberin)
+lrd_sl <- get_sl_homologs(lrd)
+aa_sl <- get_sl_homologs(aa$GeneID) 
+n_assimilation_sl <- get_sl_homologs(n_assimilation$GeneID)
+```
+
+```{r}
+int_tom <- AddModuleScore(int_tom, features = list(nxt_root_sl), name = "nxt_root_ep")
+int_tom <- AddModuleScore(int_tom, features = list(alvarez20_dir_sl), name = "NLP7_dir_targets_Alvarez20_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(alvarez20_dir_up_sl), name = "NLP7_dir_targets_up_Alvarez20_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(alvarez20_dir_down_sl), name = "NLP7_dir_targets_down_Alvarez20_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga1_targets_sl), name = "TGA1_targets_Brooks19_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga1_targets_up_sl), name = "TGA1_targets_up_Brooks19_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga1_targets_down_sl), name = "TGA1_targets_down_Brooks19_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga4_targets_sl), name = "TGA4_targets_Brooks19_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga4_targets_up_sl), name = "TGA4_targets_up_Brooks19_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga4_targets_down_sl), name = "TGA4_targets_down_Brooks19_ep", assay = "RNA")
+
+int_tom <- AddModuleScore(int_tom, features = list(autophagy_sl), name = "Autophagy_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(transporter_sl), name = "N_Transporter_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(lignin_sl), name = "Lignin_Biosys_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(suberin_sl), name = "Suberin_Biosys_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(lrd_sl), name = "LR_Dev_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(aa_sl), name = "AA_Metabolism_ep", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(n_assimilation_sl), name = "N_Assimilation_ep", assay = "RNA")
+```
+
+```{r}
+length(nxt_root)
+length(nxt_root_sl)
+length(intersect(nxt_root_sl,rownames(int_tom)))
+```
+
+#### GOIs
+
+Pathways of interest
+
+```{r, fig.width=5.5,fig.height=5}
+DotPlot(int_tom,
+  features = c("Autophagy_ep1","N_Transporter_ep1","Lignin_Biosys_ep1","Suberin_Biosys_ep1","LR_Dev_ep1","AA_Metabolism_ep1","N_Assimilation_ep1"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("Autophagy", "N_Transporter","Lignin_Biosys","Suberin_Biosys","LR_Dev","AA_Metabolism","N_Assimilation")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  ggtitle("Avg. Exp. of Sl homologs (EP) of At genes in\nN-related pathways")
+# ggsave("./tmp/pathway_DotPlot_ep.svg", width = 5.5, height = 5)
+```
+
+N-responsive genes and TF targets
+
+```{r, fig.height=5, fig.width=5}
+DotPlot(int_tom,
+  features = c("nxt_root_ep1","Solyc08g008410","Solyc08g082750","NLP7_dir_targets_up_Alvarez20_ep1","NLP7_dir_targets_down_Alvarez20_ep1"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("At N_Res_Genes", "SlNLP7A","SlNLP7B","AtNLP7 Target_Up","AtNLP7 Target_Down")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp."))
+
+# ggsave("./tmp/regulator_DotPloep.svg", width = 5.5, height = 5)
+```
+
+### KK
+
+Get tomato expressologs for above gene sets (Kajala et al 2021)
+```{r}
+# ── nxt ───────────────────────────────────────────────────────────────────────
+nxt_root_sl            <- get_sl_homologs(nxt_root,database   = "kk")
+
+# ── Alvarez 2020 direct targets ───────────────────────────────────────────────
+alvarez20_dir_sl       <- get_sl_homologs(alvarez20_dir,database   = "kk")
+alvarez20_dir_up_sl    <- get_sl_homologs(alvarez20_dir_up,database   = "kk")
+alvarez20_dir_down_sl  <- get_sl_homologs(alvarez20_dir_down,database   = "kk")
+alvarez20_dir_n_sl     <- get_sl_homologs(alvarez20_dir_n,database   = "kk")
+alvarez20_dir_c1_up_sl <- get_sl_homologs(alvarez20_dir_c1_up,database   = "kk")
+alvarez20_dir_c1_down_sl <- get_sl_homologs(alvarez20_dir_c1_down,database   = "kk")
+alvarez20_dir_c2_up_sl <- get_sl_homologs(alvarez20_dir_c2_up,database   = "kk")
+alvarez20_dir_c2_down_sl <- get_sl_homologs(alvarez20_dir_c2_down,database   = "kk")
+alvarez20_dir_c3_up_sl <- get_sl_homologs(alvarez20_dir_c3_up,database   = "kk")
+alvarez20_dir_c3_down_sl <- get_sl_homologs(alvarez20_dir_c3_down,database   = "kk")
+
+# ── Alvarez 2020 indirect targets ─────────────────────────────────────────────
+alvarez20_indir_sl     <- get_sl_homologs(alvarez20_indir,database   = "kk")
+alvarez20_indir_up_sl  <- get_sl_homologs(alvarez20_indir_up,database   = "kk")
+alvarez20_indir_down_sl <- get_sl_homologs(alvarez20_indir_down,database   = "kk")
+
+# ── Marchive 2013 ─────────────────────────────────────────────────────────────
+marchive13_sl          <- get_sl_homologs(marchive13,database   = "kk")
+
+# ── TGA1 targets ──────────────────────────────────────────────────────────────
+tga1_targets_sl        <- get_sl_homologs(tga1_targets,database   = "kk")
+tga1_targets_up_sl     <- get_sl_homologs(tga1_targets_up,database   = "kk")
+tga1_targets_down_sl   <- get_sl_homologs(tga1_targets_down,database   = "kk")
+
+# ── TGA4 targets ──────────────────────────────────────────────────────────────
+tga4_targets_sl        <- get_sl_homologs(tga4_targets,database   = "kk")
+tga4_targets_up_sl     <- get_sl_homologs(tga4_targets_up,database   = "kk")
+tga4_targets_down_sl   <- get_sl_homologs(tga4_targets_down,database   = "kk")
+
+# ── pathways of interest ──────────────────────────────────────────────────────
+autophagy_sl <- get_sl_homologs(autophagy,database   = "kk")
+transporter_sl <- get_sl_homologs(transporter,database   = "kk")
+lignin_sl <- get_sl_homologs(lignin,database   = "kk")
+suberin_sl <- get_sl_homologs(suberin,database   = "kk")
+lrd_sl <- get_sl_homologs(lrd,database   = "kk")
+aa_sl <- get_sl_homologs(aa$GeneID,database   = "kk") 
+n_assimilation_sl <- get_sl_homologs(n_assimilation$GeneID,database   = "kk")
+```
+
+```{r}
+int_tom <- AddModuleScore(int_tom, features = list(nxt_root_sl), name = "nxt_root")
+int_tom <- AddModuleScore(int_tom, features = list(alvarez20_dir_sl), name = "NLP7_dir_targets_Alvarez20", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(alvarez20_dir_up_sl), name = "NLP7_dir_targets_up_Alvarez20", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(alvarez20_dir_down_sl), name = "NLP7_dir_targets_down_Alvarez20", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga1_targets_sl), name = "TGA1_targets_Brooks19", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga1_targets_up_sl), name = "TGA1_targets_up_Brooks19", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga1_targets_down_sl), name = "TGA1_targets_down_Brooks19", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga4_targets_sl), name = "TGA4_targets_Brooks19", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga4_targets_up_sl), name = "TGA4_targets_up_Brooks19", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(tga4_targets_down_sl), name = "TGA4_targets_down_Brooks19", assay = "RNA")
+
+int_tom <- AddModuleScore(int_tom, features = list(autophagy_sl), name = "Autophagy", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(transporter_sl), name = "N_Transporter", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(lignin_sl), name = "Lignin_Biosys", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(suberin_sl), name = "Suberin_Biosys", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(lrd_sl), name = "LR_Dev", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(aa_sl), name = "AA_Metabolism", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(n_assimilation_sl), name = "N_Assimilation", assay = "RNA")
+```
+
+```{r}
+length(nxt_root)
+length(nxt_root_sl)
+length(intersect(nxt_root_sl,rownames(int_tom)))
+```
+
+#### GOIs
+
+Pathways of interest
+```{r, fig.width=5.5,fig.height=5}
+DotPlot(int_tom,
+  features = c("Autophagy1","N_Transporter1","Lignin_Biosys1","Suberin_Biosys1","LR_Dev1","AA_Metabolism1","N_Assimilation1"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("Autophagy", "N_Transporter","Lignin_Biosys","Suberin_Biosys","LR_Dev","AA_Metabolism","N_Assimilation")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  ggtitle("Avg. Exp. of Sl homologs of At genes in N-related pathways")
+# ggsave("./tmp/pathway_DotPlot_kk.svg", width = 5.5, height = 5)
+```
+
+N-responsive genes and TF targets
+
+```{r, fig.height=5, fig.width=5}
+DotPlot(int_tom,
+  features = c("nxt_root1","Solyc08g008410","Solyc08g082750","NLP7_dir_targets_up_Alvarez201","NLP7_dir_targets_down_Alvarez201"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("At N_Res_Genes", "SlNLP7A","SlNLP7B","AtNLP7 Target_Up","AtNLP7 Target_Down")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp."))
+
+# ggsave("./tmp/regulator_DotPlot_kk.svg", width = 5.5, height = 5)
+```
+
+## 2. Suberin + Lignin Biosynthetic pathways
+
+### Curated Sl genes
+
+Suberin:
+```{r, fig.height=5, fig.width=6}
+DotPlot(int_tom, features = goi_tomato %>% filter(Include == "Y",Role %in% c("Suberin_Biosys","Suberin_Regulator")) %>% pull(GeneID), split.by = "nitrate", cols = "RdBu") + 
+  guides(color = guide_colorbar(title = "Avg. Exp."), size = guide_legend(title = "Per. Exp.")) +
+  scale_x_discrete(labels = goi_tomato %>% filter(Include == "Y",Role %in% c("Suberin_Biosys","Suberin_Regulator")) %>% pull(GeneName)) +
+  theme(
+    legend.position = "top",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) 
+# ggsave("tomato-suberin.svg", width = 6, height = 5)
+```
+
+```{r}
+lfc_all_DESeq <- map_dfr(celltype_levels_sl, function(celltype) {
+    df <-  de_geno_list[["Tomato"]][[celltype]]
+
+    df %>%
+        dplyr::select(gene, DESeq2_lfc, DESeq2_padj) %>%
+        dplyr::mutate(celltype = celltype) %>%
+        dplyr::mutate(sig_label = case_when(DESeq2_padj < 0.001 ~ "***", DESeq2_padj < 0.01 ~
+            "**", DESeq2_padj < 0.05 ~ "*", TRUE ~ ""))
+})
+```
+
+
+```{r,fig.width=7.2, fig.height=7.5}
+p1 <- DotPlot(int_tom, features = goi_tomato$GeneID, cols = "RdBu") +
+  scale_x_discrete(labels = goi_tomato$GeneName) +
+  # scale_size_continuous(limits = c(0, 90)) +
+  scale_color_gradient2(
+    low = "#2c7bb6", mid = "white", high = "#d7191c", midpoint = 0,
+    limits = c(-2.5, 2.5)) +
+  theme(
+    axis.text.x = element_blank(),
+    axis.text.y = element_text(size = 10), 
+    legend.position = "top",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()) +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+         size = guide_legend(title = "Per. Exp.")) 
+
+p2 <- lfc_all %>%
+    dplyr::filter(gene %in% goi_tomato$GeneID) %>%
+    dplyr::mutate(
+      gene = factor(gene, levels = goi_tomato$GeneID,labels = goi_tomato$GeneName),
+      celltype = factor(celltype, levels = celltype_levels_sl)) %>%
+  ggplot(aes(x = celltype, y = gene, fill = FM_lfc)) + 
+  geom_tile(color = "white") +
+  geom_text(aes(label = sig_label), size = 3, color = "black") + 
+  scale_fill_gradient2(low = "#2c7bb6",
+    mid = "white", high = "#d7191c", midpoint = 0, limits = c(-4, 4), name = "log2 FC",oob = scales::squish) +
+  coord_flip() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 10), 
+        axis.text.y = element_text(size = 10), 
+        axis.title.x = element_blank(), 
+        axis.title.y = element_blank(), 
+        legend.position = "none") +
+  labs( fill = "log2 FC")
+
+p3 <- lfc_all_DESeq %>%
+    dplyr::filter(gene %in% goi_tomato$GeneID) %>%
+    dplyr::mutate(
+      gene = factor(gene, levels = goi_tomato$GeneID,labels = goi_tomato$GeneName),
+      celltype = factor(celltype, levels = celltype_levels_sl)) %>%
+  ggplot(aes(x = celltype, y = gene, fill = DESeq2_lfc)) + 
+  geom_tile(color = "white") +
+  geom_text(aes(label = sig_label), size = 3, color = "black") + 
+  scale_fill_gradient2(low = "#2c7bb6",
+    mid = "white", high = "#d7191c", midpoint = 0, limits = c(-4, 4), name = "log2 FC",oob = scales::squish) +
+  coord_flip() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 10), 
+        axis.text.y = element_text(size = 10), 
+        axis.title.x = element_blank(), 
+        axis.title.y = element_blank(), 
+        legend.position = "bottom") +
+  labs( fill = "log2 FC")
+
+
+p1/ p2 / p3 + plot_annotation(title = "Suberin genes",
+                          subtitle = "Top, expression patterns. Bottom, log2fc at HN/LN") 
+```
+
+### homolog + curated gene list
+
+
+```{r}
+int_tom <- AddModuleScore(int_tom, features = list(suberin_sl_curated), name = "Suberin_Biosys_curated", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(lignin_sl_curated), name = "Lignin_Biosys_curated", assay = "RNA")
+```
+
+```{r}
+orthology_kk %>% filter(Sl_GeneID %in% get_sl_homologs(suberin,database = "kk")) %>% 
+  mutate(At_GeneName = mapIds(org.At.tair.db, keys = At_GeneID, column = "SYMBOL", keytype = "TAIR"))
+
+orthology_kk %>% filter(Sl_GeneID %in% get_sl_homologs(lignin,database = "kk")) %>% 
+  mutate(At_GeneName = mapIds(org.At.tair.db, keys = At_GeneID, column = "SYMBOL", keytype = "TAIR"))
+```
+
+```{r, fig.height=3, fig.width=3}
+ggvenn::ggvenn(list(AlexCP = suberin_sl_curated,
+            EP = get_sl_homologs(suberin,database = "ensembl"),
+            KK = get_sl_homologs(suberin,database = "kk")
+  ),
+  fill_color = venn_cols,
+  set_name_size = 4,
+  show_percentage = F) +
+  ggtitle("Overlap of suberin biosys\ngenes and regulators in tomato") 
+```
+
+
+
+```{r, fig.width=7.2,fig.height=6.5}
+p1 <- DotPlot(int_tom,
+  features = c("Suberin_Biosys_ep1","Suberin_Biosys1","Suberin_Biosys_curated1","Lignin_Biosys_ep1","Lignin_Biosys1"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("Suberin (EP)","Suberin (KK)","Suberin (AlexCP)", 
+                              "Lignin (EP)","Lignin (KK)")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold"),
+    plot.caption.position = "plot",
+    plot.caption = element_text(size = 8, hjust = 0)
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  labs(title = "Tomato")
+  # labs(title = "Avg. Exp. of Suberin and Lignin pathway genes in tomato",
+  #      caption = "EP, Sl homologs of At genes based on EnsemblPlant database;\nKK, Sl expressologs of At genes based on KK database;\nAlexCP, Curated list of Sl genes based on AlexCP2024.") 
+
+p2 <- DotPlot(wt,
+  features = c("Suberin_Biosys1","Lignin_Biosys1"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("Suberin","Lignin")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  labs(title = "Arabidopsis")
+```
+
+```{r, sub_lignin, fig.width=7.2,fig.height=6.5}
+# Extract underlying data
+d1 <- p1$data
+d2 <- p2$data
+
+# Combine
+df <- rbind(d1, d2)
+
+# Global limits
+color_limits <- range(df$avg.exp.scaled, na.rm = TRUE)
+size_limits  <- range(df$pct.exp, na.rm = TRUE)
+
+common_scales <- list(
+  scale_color_distiller(
+    palette = "RdBu",
+    limits = color_limits,
+    oob = scales::squish
+  ),
+  scale_size(
+    limits = size_limits,
+    range = c(0, 6)   # adjust for visual match
+  )
+)
+
+p1 <- p1 + common_scales
+p2 <- p2 + common_scales
+
+p1 + p2 +
+  plot_layout(ncol = 2, widths = c(1, 0.4), guides = "collect") &
+  plot_annotation(title = "Avg. Exp. of Suberin and Lignin pathway genes",
+       caption = "EP, Sl homologs of At genes based on EnsemblPlant database;\nKK, Sl expressologs of At genes based on KK database;\nAlexCP, Curated list of Sl genes based on AlexCP2024.",
+       theme = theme(plot.caption = element_text(hjust = 0)))
+```
+
+
+```{r, fig.width=4.5,fig.height=5.5}
+DotPlot(int_tom,
+  features = c("Suberin_Biosys1","Suberin_Biosys_curated1","Lignin_Biosys1"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("Suberin (KK)","Suberin (AlexCP)", 
+                              "Lignin (KK)")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold"),
+    plot.title.position = "plot",
+    plot.caption.position = "plot",
+    plot.caption = element_text(size = 8, hjust = 0)
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  labs(title = "Avg. Exp. of Suberin and Lignin pathway genes in tomato",
+       caption = "KK, Sl expressologs of At genes based on KK database;\nAlexCP, Curated list of Sl genes based on AlexCP2024.") 
+
+```
+
+
+add curated lignin:
+
+```{r, fig.width=6,fig.height=6.5}
+p1 <- DotPlot(int_tom,
+  features = c("Suberin_Biosys1","Suberin_Biosys_curated1","Lignin_Biosys_curated1"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("Suberin (KK)","Suberin (AlexCP)", 
+                              "Lignin")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold"),
+    plot.caption.position = "plot",
+    plot.caption = element_text(size = 8, hjust = 0)
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  labs(title = "Tomato")
+
+p2 <- DotPlot(wt,
+  features = c("Suberin_Biosys1","Lignin_Biosys1"),
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = c("Suberin","Lignin")) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  labs(title = "Arabidopsis")
+
+
+# Extract underlying data
+d1 <- p1$data
+d2 <- p2$data
+
+# Combine
+df <- rbind(d1, d2)
+
+# Global limits
+color_limits <- range(df$avg.exp.scaled, na.rm = TRUE)
+size_limits  <- range(df$pct.exp, na.rm = TRUE)
+
+common_scales <- list(
+  scale_color_distiller(
+    palette = "RdBu",
+    limits = color_limits,
+    oob = scales::squish
+  ),
+  scale_size(
+    limits = size_limits,
+    range = c(0, 6)   # adjust for visual match
+  )
+)
+
+p1 <- p1 + common_scales
+p2 <- p2 + common_scales
+
+p1 + p2 +
+  plot_layout(ncol = 2, widths = c(1, 0.4), guides = "collect") &
+  plot_annotation(title = "Avg. Exp. of Suberin and Lignin pathway genes",
+       caption = "KK, Sl expressologs of At genes based on KK database;\nAlexCP, Curated list of Sl genes based on AlexCP2024.",
+       theme = theme(plot.caption = element_text(hjust = 0)))
+
+# ggsave("sub_lignin_curated.svg", width = 7.2, height = 6.5)
+```
+
+
+## 3. N-responsive genes
+
+Expression of N-responsive genes (DEGs from bulk RNAseq, as part of 4.0.Pseudobulk.Rmd analysis)
+
+```{r}
+if (!exists("sl_n_res")) sl_n_res <- readxl::read_xlsx(paste0(results_dir, "sc-bulk_de_tom_filtered.xlsx"), sheet = "Tomato_Bulk")
+head(sl_n_res)
+dim(sl_n_res)
+```
+
+```{r}
+sl_n_res_sig_up <- sl_n_res %>%
+  filter(padj < 0.05, log2FoldChange > log2fc_cutoff) %>% 
+  pull(GeneID) %>% 
+  unique()
+length(intersect(sl_n_res_sig_up,rownames(int_tom)))
+sl_n_res_sig_down <- sl_n_res %>%
+  filter(padj < 0.05, log2FoldChange < -log2fc_cutoff) %>% 
+  pull(GeneID) %>%
+  unique()
+length(intersect(sl_n_res_sig_down,rownames(int_tom)))
+```
+
+```{r}
+int_tom <- AddModuleScore(int_tom, features = list(sl_n_res_sig_up), name = "N_Res_Up", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(sl_n_res_sig_down), name = "N_Res_Down", assay = "RNA")
+```
+
+```{r, fig.height=6.5, fig.width=5}
+features <-  c("nxt_root_ep1","nxt_root1",
+               "N_Res_Up1","N_Res_Down1",
+               "Solyc08g008410","Solyc08g082750",
+               "NLP7_dir_targets_up_Alvarez20_ep1","NLP7_dir_targets_up_Alvarez201",
+               "NLP7_dir_targets_down_Alvarez20_ep1","NLP7_dir_targets_down_Alvarez201")
+feature_labels <- c("Sl homologs of At N_Res_Genes (EP)", "Sl homologs of N_Res_Genes (KK)",
+                    "Sl N_DEGs_Up", "Sl N_DEGs_Down",
+                    "SlNLP7A", "SlNLP7B",
+                    "AtNLP7 Target_Up (EP)", "AtNLP7 Target_Up (KK)",
+                    "AtNLP7 Target_Down (EP)", "AtNLP7 Target_Down (KK)")
+
+DotPlot(int_tom,
+  features = features,
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = feature_labels) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp."))
+
+# ggsave("regulator.svg", width = 5.5, height = 5)
+```
+
+```{r, fig.height=6.5, fig.width=5}
+features <-  c("N_Res_Up1","N_Res_Down1",
+               "Solyc08g008410","Solyc08g082750",
+               "NLP7_dir_targets_up_Alvarez201","NLP7_dir_targets_down_Alvarez201")
+feature_labels <- c("Sl N_DEGs_Up", "Sl N_DEGs_Down",
+                    "SlNLP7A", "SlNLP7B",
+                    "AtNLP7 Target_Up*","AtNLP7 Target_Down*")
+
+p3 <- DotPlot(int_tom,
+  features = features,
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = feature_labels) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp."))
+p3
+```
+```{r, n_res_genes, fig.width=7.2,fig.height=7}
+# Extract underlying data
+d1 <- p3$data
+d2 <- p2_at$data
+
+# Combine
+df <- rbind(d1, d2)
+
+# Global limits
+color_limits <- range(df$avg.exp.scaled, na.rm = TRUE)
+size_limits  <- range(df$pct.exp, na.rm = TRUE)
+
+common_scales <- list(
+  scale_color_distiller(
+    palette = "RdBu",
+    limits = color_limits,
+    oob = scales::squish
+  ),
+  scale_size(
+    limits = size_limits,
+    range = c(0, 6)   # adjust for visual match
+  )
+)
+
+p3_mod <- p3 + common_scales + ggtitle("Tomato")
+p2_at_mod <- p2_at + common_scales + ggtitle("Arabidopsis") 
+
+p3_mod + p2_at_mod +
+  plot_layout(ncol = 2, widths = c(1, 0.6), guides = "collect") &
+  plot_annotation(title = "Avg. Exp. of N_res genes and regulators",
+       caption = "*Sl expressologs of At genes based on KK database.",
+       theme = theme(plot.caption = element_text(hjust = 0)))
+# ggsave("n_res_genes.svg", width = 7.2, height = 7)
+```
+
+Use NLP7A/B targets from the TARGET instead of At homologs. Note that target genes from pseudobulk analysis are used here, analysis of cell-type-specific targets is in TARGET folder.
+```{r}
+int_tom <- AddModuleScore(int_tom, features = list(nlp7a_down), name = "NLP7a_Down", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(nlp7a_up), name = "NLP7a_Up", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(nlp7b_down), name = "NLP7b_Down", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(nlp7b_up), name = "NLP7b_Up", assay = "RNA")
+```
+
+```{r, fig.height=6.5, fig.width=7.2}
+features <-  c("N_Res_Up1","N_Res_Down1",
+               "Solyc08g008410","NLP7a_Up1","NLP7a_Down1",
+               "Solyc08g082750","NLP7b_Up1","NLP7b_Down1")
+feature_labels <- c("Sl N_DEGs_Up", "Sl N_DEGs_Down",
+                    "SlNLP7A", "SlNLP7A Target_Up","SlNLP7A Target_Down",
+                    "SlNLP7B", "SlNLP7B Target_Up","SlNLP7B Target_Down")
+
+p4 <- DotPlot(int_tom,
+  features = features,
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = feature_labels) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1,size = 10),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    axis.text = element_text(size = 10),
+    title = element_text(size = 10, face = "bold")
+  ) + 
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp."))
+
+# Extract underlying data
+d1 <- p4$data
+d2 <- p2_at$data
+
+# Combine
+df <- rbind(d1, d2)
+
+# Global limits
+color_limits <- range(df$avg.exp.scaled, na.rm = TRUE)
+size_limits  <- range(df$pct.exp, na.rm = TRUE)
+
+common_scales <- list(
+  scale_color_distiller(
+    palette = "RdBu",
+    limits = color_limits,
+    oob = scales::squish
+  ),
+  scale_size(
+    limits = size_limits,
+    range = c(0, 6)   # adjust for visual match
+  )
+)
+
+p4_mod <- p4 + common_scales + ggtitle("Tomato")
+p2_at_mod <- p2_at + common_scales + ggtitle("Arabidopsis") 
+
+p4_mod + p2_at_mod +
+  plot_layout(ncol = 2, widths = c(1, 0.7), guides = "collect") &
+  plot_annotation(title = "Avg. Exp. of N_res genes and regulators",
+       theme = theme(plot.caption = element_text(hjust = 0)))
+# ggsave("n_res_genes_NLP7.svg", width = 7.2, height = 6.5)
+```
+## 4. At Responsive_Cortex markers
+
+```{r}
+conserved_markers <- read_csv(paste0(results_dir, "conserved_markers_celltype/wt_only-Cortex_Res.csv")) %>% dplyr::filter(max_pval < padj_cutoff)
+conserved_markers$avg_log2FC <- rowMeans(conserved_markers %>%
+    dplyr::select(ends_with("avg_log2FC")), na.rm = TRUE)
+conserved_markers$avg_pct.1 <- rowMeans(conserved_markers %>%
+    dplyr::select(ends_with("pct.1")), na.rm = TRUE)
+conserved_markers$avg_pct.2 <- rowMeans(conserved_markers %>%
+    dplyr::select(ends_with("pct.2")), na.rm = TRUE)
+cor_res <-  conserved_markers %>%
+        dplyr::select(gene, avg_log2FC, avg_pct.1, avg_pct.2, max_pval) %>%
+        dplyr::filter(avg_log2FC > log2fc_cutoff) %>% 
+  pull(gene)
+
+cor_res_sl <- get_sl_homologs(cor_res, database = "kk")
+
+cortex_de_sup <- readxl::read_xlsx(path = paste0(results_dir, "Responsive_wt_DE_results_all.xlsx"), sheet = "Cortex_Res_vs_NonRes") %>% 
+  filter(FM_threshold == "Up") %>% 
+  pull(gene)
+
+cortex_de_sup_sl <- get_sl_homologs(cortex_de_sup, database = "kk")
+
+
+core_res_cor <- intersect(cor_res, cortex_de_sup)
+core_res_cor_sl <- get_sl_homologs(core_res_cor, database = "kk")
+
+int_tom <- AddModuleScore(int_tom, features = list(cor_res_sl), name = "cortex_res_markers", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(cortex_de_sup_sl), name = "cortex_de_sup", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(core_res_cor_sl), name = "cortex_res_core", assay = "RNA")
+
+wt <- AddModuleScore(wt, features = list(cor_res), name = "cortex_res_markers", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(cortex_de_sup), name = "cortex_de_sup", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(core_res_cor), name = "cortex_res_core", assay = "RNA")
+```
+
+
+```{r}
+ggvenn(list(Res_markers = cor_res,
+            Res_vs_Non_Res = cortex_de_sup),
+  fill_color = venn_cols,
+  show_percentage = F) +
+  ggtitle("Overlap of At responsive Cortex markers\nand DE genes in responsive vs non-responsive")
+```
+
+```{r}
+ggvenn(list(Res_markers = cor_res_sl,
+            Res_vs_Non_Res = cortex_de_sup_sl),
+  fill_color = venn_cols,
+  show_percentage = F) +
+  ggtitle("Overlap of Sl expressologs of At responsive Cortex markers\nand DE genes in responsive vs non-responsive")
+```
+
+Avg. exp of all Sl expressologs of At responsive Cortex markers are enriched mostly in tomato Endodermis.
+```{r, fig.height=6.5,fig.width=7}
+p1 <- DotPlot(int_tom, features = c("cortex_res_markers1","cortex_de_sup1", "cortex_res_core1"), split.by = "nitrate",
+        cols = "RdBu") +
+  scale_x_discrete(labels = c("Cortex_Res vs all cells", "Cortex_Res vs Cortex_NonRes","Core Genes")) +
+  labs(title = "Ave. Exp. of Sl Expressologs of\nAt Responsive Cortex markers",
+       x = "", y = "") +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  theme(title = element_text(size = 10, face = "bold"),
+        axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 10),
+        legend.position = "right") +
+  scale_color_distiller(
+     palette = "RdBu",
+   limits  = c(-2.5,2.5),   
+  ) +
+  scale_size_continuous(
+    limits = c(0, 100),  
+  ) 
+
+# Idents(wt) <- "celltype_v1.3"
+# levels(wt) <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Cortex_Res", "Cortex_NonRes", "Endodermis_Res",
+#                 "Endodermis_NonRes", "Pericycle_Res","Pericycle_NonRes", "Procambium", "Phloem", "Xylem")
+Idents(wt) <- "celltype_v1.1"
+p2 <- DotPlot(wt, 
+              features = c("cortex_res_markers1","cortex_de_sup1", "cortex_res_core1"), 
+              split.by = "nitrate",
+              cols = "RdBu") +
+  scale_x_discrete(labels = c("Cortex_Res vs all cells", "Cortex_Res vs Cortex_NonRes","Core Genes")) +
+  labs(title = "Ave. Exp. of At Responsive Cortex markers",
+       x = "", y = "") +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  theme(title = element_text(size = 10, face = "bold"),
+        axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 10),
+        legend.position = "right") +
+  scale_color_distiller(
+    palette = "RdBu",
+    limits  = c(-2.5,2.5),   
+  ) +
+  scale_size_continuous(
+    limits = c(0, 100),  
+  ) 
+
+p1+p2+ plot_layout(guides = "collect") & theme(plot.title.position = "plot")
+```
+
+Check expression of individual genes (a few hundred genes in total, so we can do heatmap):
+
+```{r}
+int_tom$celltype_N <- paste0(int_tom$celltype_v1.0, "-", int_tom$nitrate)
+
+avg_exp_tom <- AverageExpression(int_tom, group.by = "celltype_N", assay = "RNA", return.seurat = TRUE)
+
+geneset <- intersect(core_res_cor_sl, rownames(avg_exp_tom))
+avg_exp_tom <- ScaleData(avg_exp_tom, features = geneset)
+
+col_orders <- rep(celltype_levels_sl, each = 2) %>%  paste(c("1mM", "10mM"), sep = "-")
+
+mat <- LayerData(avg_exp_tom, layer = "scale.data")[geneset,] %>% 
+  as.data.frame() %>%
+  relocate(col_orders) %>% 
+  as.matrix()
+```
+
+```{r}
+ph_sl_cor <- pheatmap::pheatmap(mat,
+                      cluster_cols = FALSE,
+                      show_rownames = FALSE,
+                      angle_col = 90)
+```
+
+Extracts genes in each cluster
+```{r}
+# Extract the hclust tree
+hc_tree <- ph_sl_cor$tree_row
+print(hc_tree)
+
+# Visualize tree to decide where to define clusters of genes following certain patterns
+plot(hc_tree, labels = FALSE)
+abline(h = 6.5, col = "red") 
+
+gene_clusters <- cutree(hc_tree, h = 6.5)
+
+# Check cluster sizes
+table(gene_clusters)
+
+# Add cluster annotations to pheatmap
+gene_order <- hc_tree$labels[hc_tree$order]
+annotation_row <- data.frame(
+  Cluster = factor(gene_clusters)) 
+
+annotation_row <- annotation_row[rownames(mat), , drop = FALSE]
+
+# Replot with cluster annotations
+
+pheatmap::pheatmap(mat, cluster_cols = FALSE,
+         show_rownames = FALSE,
+       angle_col = 90,
+       annotation_row = annotation_row)
+```
+
+```{r, fig.width=7.2, fig.height=4}
+ann_colors <- list(
+  Cluster = c("5" = "#1b9e77", "7" = "#d95f02", "3" = "gray70", 
+              "1" = "gray70", "2" = "gray70", "4" = "gray70",
+              "5" = "gray70", "6" = "gray70", "8" = "gray70", "9" = "gray70",
+              "10" = "gray70", "11" = "gray70", "12" = "gray70", "13" = "gray70",
+              "14" = "gray70", "15" = "gray70", "16" = "gray70", "17" = "gray70", "18" = "gray70",
+              "19" = "gray70", "20" = "gray70", "21" = "gray70")
+)
+
+pheatmap::pheatmap(mat, 
+         cluster_cols = FALSE,
+          show_rownames = FALSE,
+         angle_col = 90,
+         annotation_row = annotation_row,
+        annotation_colors = ann_colors,
+        annotation_legend = FALSE)
+```
+
+```{r}
+cluster5 <- names(gene_clusters)[gene_clusters == "5"] # exodermis-enriched genes
+cluster7 <- names(gene_clusters)[gene_clusters == "7"] # endodermis-enriched genes
+length(cluster5)
+length(cluster7)
+```
+
+```{r}
+mapman_sl %>% 
+  filter(GeneID %in% cluster5) %>% 
+  left_join(orthology_kk , by = c("GeneID" = "Sl_GeneID")) %>%
+  mutate(At_GeneName = mapIds(org.At.tair.db, keys = At_GeneID, column = "SYMBOL", keytype = "TAIR")) %>% 
+  dplyr::select(GeneID, DESCRIPTION,At_GeneID, At_GeneName, BINCODE, NAME)
+```
+```{r}
+mapman_sl %>% 
+  filter(GeneID %in% cluster7) %>% 
+  left_join(orthology_kk , by = c("GeneID" = "Sl_GeneID")) %>%
+  mutate(At_GeneName = mapIds(org.At.tair.db, keys = At_GeneID, column = "SYMBOL", keytype = "TAIR")) %>% 
+  dplyr::select(GeneID, DESCRIPTION,At_GeneID, At_GeneName, BINCODE, NAME)
+```
+
+## 5. GO/Mapman enrichment of DEGs in each cell type
+
+### DEGs
+
+
+```{r}
+up_genes_list <- list()
+for (i in celltype_levels_sl) {
+    up_genes_list[[i]] <- de_tom %>%
+        dplyr::filter(celltype == i,
+          FM_padj < padj_cutoff,
+          FM_lfc > 0.5) %>%
+        dplyr::pull(gene)
+}
+
+down_genes_list <- list()
+for (i in celltype_levels_sl) {
+    down_genes_list[[i]] <- de_tom %>%
+        dplyr::filter(celltype == i, 
+          FM_padj < padj_cutoff,
+          FM_lfc < -0.5) %>%
+        dplyr::pull(gene)
+}
+```
+
+### GOs
+
+GO terms for tomato are retrieved from Sol Genomics Network and GOA database. We will use GO ID-gene mapping from the first one, and GO ID-Name mappings from the ebi go.obo database (https://current.geneontology.org/ontology/go.obo).
+- Sol Genomics Network: https://solgenomics.net/ftp/tomato_genome/annotation/ITAG4.1_release/ITAG4.1_goterms.txt
+- GOA database: https://ftp.ebi.ac.uk/pub/databases/GO/goa/proteomes/284179.S_lycopersicum_genome_cv_Heinz_1706.goa
+
+```{r, eval=FALSE}
+#process GO term annotation from Sol Genomics Network, run only once
+sol_go <- read_tsv(paste0(ref_dir, "ITAG4.1_goterms.txt"), col_names = c("GeneID", "GO_ID")) %>%
+  dplyr::mutate(GeneID = sub("\\..*$", "", GeneID))
+
+head(sol_go)
+
+term2gene <- sol_go %>%
+  dplyr::filter(!is.na(GO_ID) & GO_ID != "") %>%
+  tidyr::separate_rows(GO_ID, sep = ",") %>%
+  dplyr::rename(term = GO_ID, gene = GeneID)
+
+library(ontologyIndex)
+
+go <- get_ontology("../../references/go.obo", extract_tags = "everything")
+
+term2name <- tibble(
+  term = names(go$name),
+  name = go$name,
+  ontology = sapply(go$namespace, `[`, 1)   # extract first element of each list
+) %>% 
+  mutate(ontology = case_when(
+    ontology == "biological_process" ~ "BP",
+    ontology == "molecular_function" ~ "MF",
+    ontology == "cellular_component" ~ "CC",
+    TRUE ~ ontology
+  ))
+
+sol_go <- term2gene %>% 
+  left_join(term2name, by = "term")
+
+write_csv(sol_go, paste0(ref_dir, "ITAG4.1_GO.csv"))
+
+```
+
+
+```{r}
+sol_go <- read_csv(paste0(ref_dir, "ITAG4.1_GO.csv"))
+term2gene <- sol_go %>%
+  filter(ontology == "BP") %>%
+  dplyr::select(term, gene) 
+
+term2name <- sol_go %>%
+  filter(ontology == "BP") %>%
+  dplyr::select(term, name) 
+```
+
+```{r, eval=FALSE}
+goa_sl <- read_tsv(paste0(ref_dir, "284179.S_lycopersicum_genome_cv_Heinz_1706.goa"),
+                    comment = "!",
+                    col_names = c("DB", "DB_Object_ID", "DB_Object_Symbol", "Qualifier", "GO_ID", "DB:Reference", "Evidence_Code", "With_From", "Aspect", "DB_Object_Name", "DB_Object_Synonym", "DB_Object_Type", "Taxon_ID", "Date", "Assigned_By", "Annotation_Extension", "Gene_Product_Form_ID")) %>% 
+  filter(Aspect == "P") %>% # Biological process
+  mutate(GeneID = str_remove(DB_Object_Synonym, "\\..*$"))
+head(goa_sl)
+```
+
+
+Up-regulated DEGs
+```{r, fig.height=5,fig.width=6}
+ego_de <- compareCluster(
+  geneCluster    = up_genes_list,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(int_tom),
+  TERM2GENE       = term2gene,
+  TERM2NAME       = term2name
+)
+
+dotplot(ego_de, showCategory = 15) + 
+  ggtitle("GO terms enriched in Up-regulated DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) 
+```
+
+Down-regulated DEGs
+```{r, fig.height=5,fig.width=6,error = TRUE}
+
+ego_de <- compareCluster(
+  geneCluster    = down_genes_list,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(int_tom),
+  TERM2GENE       = term2gene,
+  TERM2NAME       = term2name
+)
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("GO terms enriched in Down-regulated DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) 
+```
+
+Not very useful.
+
+### Mapman - tomato
+
+propagate gene assignments up the hierarchy
+```{r}
+# keep only rows with genes
+leaf_df <- mapman_sl %>%
+  dplyr::filter(!is.na(GeneID))
+
+# function to generate all parent BINCODEs
+get_parents <- function(bincode) {
+  parts <- unlist(strsplit(bincode, "\\."))
+  sapply(seq_along(parts), function(i) paste(parts[1:i], collapse = "."))
+}
+
+# expand to all ontology levels
+ontology_gene_map <- leaf_df %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(parent_BINCODE = list(get_parents(BINCODE))) %>%
+  tidyr::unnest(parent_BINCODE) %>%
+  dplyr::ungroup()
+
+ontology_info <- mapman_sl %>%
+  dplyr::select(BINCODE, parent_NAME = NAME, parent_depth = depth) %>%
+  dplyr::distinct()
+
+ontology_gene_map <- ontology_gene_map %>%
+  dplyr::left_join(
+    ontology_info,
+    by = c("parent_BINCODE" = "BINCODE")
+  )
+
+
+mapman_sl_exp <- ontology_gene_map %>%
+  dplyr::select(
+    BINCODE = parent_BINCODE,
+    NAME = parent_NAME,
+    GeneID,
+    depth = parent_depth
+  ) %>% 
+  mutate(end = ifelse(BINCODE %in% unique(leaf_df$BINCODE), TRUE, FALSE)) 
+
+# write_csv(mapman_sl_exp, paste0(ref_dir, "MapMan_ITAG4.1_expanded.csv"))
+head(mapman_sl_exp)
+```
+
+```{r}
+table(mapman_sl_exp$depth)
+```
+
+Use only the largest ontology groups for MapMan enrichment
+```{r}
+mapman_sl_d1 <- mapman_sl_exp %>%
+  filter(depth == 1)
+
+length(unique(mapman_sl_d1$BINCODE))
+```
+```{r}
+term2gene_sl <- mapman_sl_d1 %>%
+  dplyr::select(term = BINCODE, gene = GeneID)
+term2name_sl <- mapman_sl_d1 %>%
+  dplyr::select(term = BINCODE, name = NAME) 
+```
+
+
+Up-regulated DEGs
+```{r}
+ego_de <- compareCluster(
+  geneCluster    = up_genes_list,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(int_tom),
+  TERM2GENE       = term2gene_sl,
+  TERM2NAME       = term2name_sl
+)
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("Mapman terms enriched in Up-regulated DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 8)) 
+```
+
+Down-regulated DEGs
+```{r}
+ego_de <- compareCluster(
+  geneCluster    = down_genes_list,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(int_tom),
+  TERM2GENE       = term2gene_sl,
+  TERM2NAME       = term2name_sl
+)
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("Mapman terms enriched in Down-regulated DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 8)) 
+```
+
+
+d3:
+```{r}
+mapman_sl_d3 <- mapman_sl_exp %>%
+  filter(depth == 3)
+
+term2gene_sl <- mapman_sl_d3 %>%
+  dplyr::select(term = BINCODE, gene = GeneID)
+term2name_sl <- mapman_sl_d3 %>%
+  dplyr::select(term = BINCODE, name = NAME) 
+```
+
+
+Up-regulated DEGs
+```{r}
+ego_de <- compareCluster(
+  geneCluster    = up_genes_list,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(int_tom),
+  TERM2GENE       = term2gene_sl,
+  TERM2NAME       = term2name_sl
+)
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("Mapman terms enriched in Up-regulated DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 8)) 
+```
+
+Down-regulated DEGs
+```{r}
+ego_de <- compareCluster(
+  geneCluster    = down_genes_list,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(int_tom),
+  TERM2GENE       = term2gene_sl,
+  TERM2NAME       = term2name_sl
+)
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("Mapman terms enriched in Down-regulated DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 8)) 
+```
+
+Exodermis up and down
+```{r, fig.width=5, fig.height=7}
+ego_de <- compareCluster(
+  geneCluster    = list(
+    "Exodermis_Up_DEGs" = up_genes_list[["Exodermis"]],
+    "Exodermis_Down_DEGs" = down_genes_list[["Exodermis"]]
+  ),
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(int_tom),
+  TERM2GENE       = term2gene_sl,
+  TERM2NAME       = term2name_sl
+)
+
+dotplot(ego_de, showCategory = 7) + 
+  ggtitle("MapMan ontologies enriched in exodermis DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 8)) 
+# ggsave("figs67.svg", width = 5, height = 7)
+```
+
+```{r, fig.height=7,fig.width=5.5}
+sl_DEGs <- list(
+  Exodermis_Tomato = c(up_genes_list[["Exodermis"]], down_genes_list[["Exodermis"]]),
+  Cortex_Tomato = c(up_genes_list[["Cortex"]], down_genes_list[["Cortex"]]),
+  Endodermis_Tomato = c(up_genes_list[["Endodermis"]], down_genes_list[["Endodermis"]])
+)
+options(enrichment_force_universe = FALSE)
+ego_de_sl <- compareCluster(
+  geneCluster    = sl_DEGs,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(int_tom),
+  TERM2GENE       = term2gene_sl,
+  TERM2NAME       = term2name_sl
+)
+
+dotplot(ego_de_sl, showCategory = 10) + 
+  ggtitle("Mapman terms enriched in Tomato DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 8)) 
+
+# write_csv(ego_de_sl@compareClusterResult, paste0(results_dir, "Mapman_enrichment_DEGs_sl.csv"))
+
+# ggsave("GO_enrichment_DEGs_sl.svg", width = 5.5, height = 7)
+```
+
+```{r, fig.height=7,fig.width=5.5}
+options(enrichment_force_universe = TRUE)
+ego_de_sl <- compareCluster(
+  geneCluster    = sl_DEGs,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(int_tom),
+  TERM2GENE       = term2gene_sl,
+  TERM2NAME       = term2name_sl
+)
+
+dotplot(ego_de_sl, showCategory = 10) + 
+  ggtitle("Mapman terms enriched in Tomato DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 8)) 
+
+```
+
+### Mapman -At
+
+propagate gene assignments up the hierarchy
+```{r}
+# keep only rows with genes
+leaf_df <- mapman_at %>%
+  dplyr::filter(!is.na(GeneID))
+
+# function to generate all parent BINCODEs
+get_parents <- function(bincode) {
+  parts <- unlist(strsplit(bincode, "\\."))
+  sapply(seq_along(parts), function(i) paste(parts[1:i], collapse = "."))
+}
+
+# expand to all ontology levels
+ontology_gene_map <- leaf_df %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(parent_BINCODE = list(get_parents(BINCODE))) %>%
+  tidyr::unnest(parent_BINCODE) %>%
+  dplyr::ungroup()
+
+ontology_info <- mapman_at %>%
+  dplyr::select(BINCODE, parent_NAME = NAME, parent_depth = depth) %>%
+  dplyr::distinct()
+
+ontology_gene_map <- ontology_gene_map %>%
+  dplyr::left_join(
+    ontology_info,
+    by = c("parent_BINCODE" = "BINCODE")
+  )
+
+
+mapman_at_exp <- ontology_gene_map %>%
+  dplyr::select(
+    BINCODE = parent_BINCODE,
+    NAME = parent_NAME,
+    GeneID,
+    depth = parent_depth
+  ) %>% 
+  mutate(end = ifelse(BINCODE %in% unique(leaf_df$BINCODE), TRUE, FALSE)) 
+# write_csv(mapman_at_exp, paste0(ref_dir, "MapMan_At_expanded.csv")) #added to main excel file
+head(mapman_at_exp)
+```
+
+```{r}
+table(mapman_at_exp$depth)
+```
+
+```{r}
+mapman_at_d1 <- mapman_at_exp %>%
+  filter(depth == 1)
+
+length(unique(mapman_at_d1$BINCODE))
+```
+
+```{r}
+term2gene_at <- mapman_at_d1 %>%
+  dplyr::select(term = BINCODE, gene = GeneID)
+term2name_at <- mapman_at_d1 %>%
+  dplyr::select(term = BINCODE, name = NAME) 
+```
+
+```{r}
+up_genes_list <- list()
+for (i in celltype_levels_v1.1) {
+    up_genes_list[[i]] <- de_arab %>%
+        dplyr::filter(celltype == i,
+          FM_padj < padj_cutoff,
+          FM_lfc > 0.5) %>%
+        dplyr::pull(gene)
+}
+
+down_genes_list <- list()
+for (i in celltype_levels_v1.1) {
+    down_genes_list[[i]] <- de_arab %>%
+        dplyr::filter(celltype == i, 
+          FM_padj < padj_cutoff,
+          FM_lfc < -0.5) %>%
+        dplyr::pull(gene)
+}
+```
+
+Up-regulated DEGs
+```{r, fig.height=10,fig.width=7.2}
+ego_de <- compareCluster(
+  geneCluster    = up_genes_list,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(wt),
+  TERM2GENE       = term2gene_at,
+  TERM2NAME       = term2name_at
+)
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("Mapman terms enriched in Up-regulated DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 8)) 
+```
+
+Down-regulated DEGs
+```{r, fig.height=10,fig.width=7.2}
+ego_de <- compareCluster(
+  geneCluster    = down_genes_list,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(wt),
+  TERM2GENE       = term2gene_at,
+  TERM2NAME       = term2name_at
+)
+
+dotplot(ego_de, showCategory = 5) + 
+  ggtitle("Mapman terms enriched in Down-regulated DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 8)) 
+```
+
+
+
+```{r, fig.height=7,fig.width=5}
+at_DEGs <- list(
+  Cortex_Arab = c(up_genes_list[["Cortex"]],down_genes_list[["Cortex"]]),
+  Endodermis_Arab = c(up_genes_list[["Endodermis"]],down_genes_list[["Endodermis"]])
+)
+
+ego_de_at <- compareCluster(
+  geneCluster    = at_DEGs,
+  fun            = enricher,
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(wt),
+  TERM2GENE       = term2gene_at,
+  TERM2NAME       = term2name_at
+)
+
+dotplot(ego_de_at, showCategory = 10) + 
+  ggtitle("Mapman terms enriched in Arabidopsis DEGs") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 8)) 
+# write_csv(ego_de_at@compareClusterResult, paste0(results_dir, "Mapman_enrichment_DEGs_at.csv"))
+# ggsave("Mapman_enrichment_DEGs_at.svg", width = 5, height = 7)
+```
+
+### summary of tomato and At
+
+```{r, fig.height=6,fig.width=7.2}
+mapman_results <- merge_result(list(Tomato = ego_de_sl, Arabidopsis = ego_de_at))
+mapman_results <- mapman_results[, -1]
+
+mapman_results %>% 
+  ggplot(aes(x = Cluster, y = Description, size = FoldEnrichment, color = p.adjust)) +
+  geom_point() +
+  scale_color_continuous(low = "#dc6765", high = "#397fba") +
+  labs(title = "MapMan enrichment of DEGs in Tomato and Arabidopsis",
+       x = "",
+       y = "",
+       color = "p.adjust",
+       size = "Fold Enrichment") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1,
+        axis.text.y = element_text(size = 8)),
+        legend.position = "top")+
+  coord_flip()
+# ggsave("Mapman_enrichment_DEGs_summary.svg", width = 7.2, height = 5)
+```
+
+
+```{r}
+mapman_results <- readxl::read_excel(paste0(results_dir, "Mapman_enrichment_DEGs_comparison.xlsx")) %>% 
+  filter(Include == "Y") 
+```
+
+## 6. NLP7A/B targets
+
+Suberin and lignin genes that are SlNLP7a/b targets (again targets from pseudobulk analysis are used here)
+
+```{r, fig.height=3.5,fig.width=4}
+df <- data.frame(
+  GeneID = c(suberin_sl_curated, lignin_sl_curated),
+  Pathway = c(rep("Suberin", length(suberin_sl_curated)),
+               rep("Lignin", length(lignin_sl_curated)))
+) %>% 
+  mutate(NLP7A = ifelse(GeneID %in% nlp7a_up, "Up", ifelse(GeneID %in% nlp7a_down, "Down", "NA")),
+         NLP7B = ifelse(GeneID %in% nlp7b_up, "Up", ifelse(GeneID %in% nlp7b_down, "Down", "NA"))) %>% 
+  pivot_longer(cols = c(NLP7A, NLP7B), names_to = "Regulator", values_to = "Regulation") %>%
+  mutate(Pathway = factor(Pathway, levels = c("Suberin", "Lignin")),
+         Regulator = factor(Regulator, levels = c("NLP7A", "NLP7B")),
+         Regulation = factor(Regulation, levels = c("Up", "Down", "NA")))
+
+df %>% 
+  ggplot(aes(x = Pathway, fill = Regulation)) +
+  geom_bar(position = "dodge") +
+  facet_wrap(~Regulator) +
+  labs(title = "Overlap of NLP7A/B targets with suberin and lignin genes",
+       x = "Pathway",
+       y = "Number of Genes") +
+  scale_fill_manual(values = c("Up" = "#F8766D", "Down" = "#00BFC4", "NA" = "gray70")) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+# ggsave("NLP7_targets_overlap.svg", width = 4, height = 3.5)
+```
+
+
+## 7. Exodermis DEGs
+
+Q: where are orthologs of tomato exodermis DEGs expressed in At? Are they DE at different nitrate conditions?
+
+```{r}
+exo_de <- de_tom %>%
+  filter(celltype == "Exodermis",
+         FM_threshold != "Not Sig") 
+length(exo_de$gene)
+exo_de_unique <- de_tom %>% 
+  filter(gene %in% exo_de$gene,
+         FM_threshold != "Not Sig") %>%
+  group_by(gene) %>%
+  summarise(n_sig = n()) %>%
+  filter(n_sig == 1) %>%
+  pull(gene)
+length(exo_de_unique)
+```
+
+```{r}
+int_tom$celltype_N <- paste0(int_tom$celltype_v1.0, "-", int_tom$nitrate)
+
+avg_exp_tom <- AverageExpression(int_tom, group.by = "celltype_N", assay = "RNA", return.seurat = TRUE)
+
+geneset <- intersect(exo_de_unique, rownames(avg_exp_tom))
+avg_exp_tom <- ScaleData(avg_exp_tom, features = geneset)
+
+col_orders <- rep(celltype_levels_sl, each = 2) %>%  paste(c("1mM", "10mM"), sep = "-")
+
+```
+Exodermis-specific DEGs:
+```{r}
+mat <- LayerData(avg_exp_tom, layer = "scale.data")[geneset,] %>% 
+  as.data.frame() %>%
+  relocate(col_orders) %>% 
+  as.matrix()
+
+pheatmap::pheatmap(mat,angle_col = 90)
+```
+
+Exodermis-specific DEGs with expressologs:
+```{r}
+exo_de_unique_with_expressologs <- orthology_kk %>% 
+  filter(Sl_GeneID %in% exo_de_unique,
+         !is.na(At_GeneID)) %>% 
+  pull(Sl_GeneID) %>% 
+  unique()
+
+mat <- LayerData(avg_exp_tom, layer = "scale.data")[exo_de_unique_with_expressologs,] %>% 
+  as.data.frame() %>%
+  relocate(col_orders) %>% 
+  as.matrix()
+
+p <- pheatmap::pheatmap(mat,angle_col = 90)
+exo_de_unique_with_expressologs_ordered <- p$tree_row$labels[p$tree_row$order]
+```
+
+Get At expressologs
+```{r}
+at_ids <- orthology_kk$At_GeneID[
+  match(exo_de_unique_with_expressologs_ordered, orthology_kk$Sl_GeneID)
+]
+at_ids <- unique(at_ids)
+names(at_ids) <- mapIds(org.At.tair.db, keys = at_ids, column = "SYMBOL", keytype = "TAIR")
+names(at_ids)[is.na(names(at_ids))] <- at_ids[is.na(names(at_ids))]
+length(at_ids)
+```
+Show expressions as dotplot
+```{r}
+Idents(wt) <- "celltype_v1.1"
+DotPlot(wt, unname(at_ids), split.by = "nitrate", cols = "RdBu") +
+  scale_x_discrete(labels = names(at_ids)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.text.y = element_text(size = 10)) 
+```
+
+Show expressions as heatmaps:
+```{r}
+wt$celltype_N <- paste0(wt$celltype_v1.1, "-", wt$nitrate)
+
+avg_exp_wt <- AverageExpression(wt, group.by = "celltype_N", assay = "RNA", return.seurat = TRUE)
+
+geneset <- intersect(at_ids, rownames(avg_exp_wt))
+avg_exp_wt <- ScaleData(avg_exp_wt, features = geneset)
+
+col_orders <- rep(celltype_levels_v1.1, each = 2) %>%  paste(c("1mM", "10mM"), sep = "-")
+
+mat <- LayerData(avg_exp_wt, layer = "scale.data")[geneset,] %>% 
+  as.data.frame() %>%
+  relocate(col_orders) %>% 
+  as.matrix()
+```
+```{r}
+label_map <- setNames(names(at_ids), at_ids)
+rownames(mat) <- label_map[rownames(mat)]
+
+pheatmap::pheatmap(mat,angle_col = 90)
+```
+
+Heatmap where At genes are in the same order as heatmap generated for Sl genes.
+```{r}
+pheatmap::pheatmap(mat,
+         cluster_rows = FALSE,
+                   angle_col = 90)
+
+```
+
+
+## sessionInfo
+
+```{r}
+sessionInfo()
+```
+
+

@@ -1,0 +1,1329 @@
+---
+title: '6. Sub-population analysis of tomato'
+author: "ZD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE, dpi = 300)
+setwd("/Users/zd/Library/CloudStorage/OneDrive-NorwichBioscienceInstitutes/RNAseq-Analysis/All_2024/Github_Repo/src/Tomato")
+```
+
+Analysis of nitrate responsiveness at sub-population level. 
+
+## 0. Load
+
+```{r, message=FALSE}
+# Load packages and functions
+suppressMessages({
+  library(patchwork)
+  library(DESeq2)
+  library(knitr)
+  library(Seurat)
+  library(pheatmap)
+  library(UpSetR)
+  library(grid)
+  library(cowplot)
+  library(clusterProfiler)
+  library(RColorBrewer)
+  library(ggvenn)
+  library(org.At.tair.db)
+  library(ggridges)
+  library(eulerr)
+  library(tidyverse)
+})
+
+source('../Functions.R')
+
+alpha <- 0.05
+padj_cutoff <- 0.05
+log2fc_cutoff <- 1
+venn_cols <- c("#ea7d90", "#bae3f4", "#fabf01", "#82c785")
+nitrate_colors <- c("1mM" = "#00BFC4", "10mM" = "#F8766D")
+results_dir <- "../../results/"
+ref_dir <- "../../references/"
+celltype_levels_sl <- c(
+  "Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Exodermis",
+  "Cortex", "Endodermis", "Pericycle", "Phloem&Procamb", "Xylem"
+)
+sl_n_res <- readxl::read_xlsx(paste0(results_dir, "sc-bulk_de_tom_filtered.xlsx"), sheet = "Tomato_Bulk")
+
+anno_version <- "celltype_v1.0"
+saverds <- FALSE
+
+int_tom <- readRDS(paste0(results_dir, "tom_cytotrace_3.0.rds"))
+
+DefaultAssay(int_tom) <- "RNA"
+Idents(int_tom) <- anno_version
+levels(int_tom) <- celltype_levels_sl
+```
+
+Prepare objects
+```{r}
+go_list <- list()
+de_results_list <- list()
+metadata <- int_tom@meta.data %>%
+  dplyr::mutate(celltype_v1.1 = celltype_v1.0) %>% 
+  rownames_to_column(var = "rownames")
+
+plot_list <- list()
+```
+
+Gene lists
+```{r}
+padj_cutoff
+log2fc_cutoff
+
+sl_n_res_genes <- sl_n_res %>% 
+  filter(padj < padj_cutoff, abs(log2FoldChange) > log2fc_cutoff) %>% 
+  pull(GeneID) %>% 
+  unique()
+length(sl_n_res_genes)
+
+set.seed(123)
+rdn_gene1 <- sample(rownames(int_tom), length(intersect(sl_n_res_genes, rownames(int_tom))))
+rdn_gene2 <- sample(rownames(int_tom), length(intersect(sl_n_res_genes, rownames(int_tom))))
+rdn_gene3 <- sample(rownames(int_tom), length(intersect(sl_n_res_genes, rownames(int_tom))))
+
+features <- c("N_Res_Genes1","cytotrace",
+              "Solyc08g008410", "Solyc08g082750",
+              "Random_Genes_11","Random_Genes_21","Random_Genes_31")
+
+features_labels <- c("N_Res_Genes","Cytotrace", 
+                     "SlNLP7A","SlNLP7B",
+                     "Random_Genes_1","Random_Genes_2","Random_Genes_3")
+```
+
+
+```{r}
+int_tom <- AddModuleScore(int_tom, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+int_tom <- AddModuleScore(int_tom, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(int_tom, group.by = "seurat_clusters", label = T, label.box = TRUE, repel = T) + NoLegend()) + 
+  (DimPlot(int_tom, group.by = anno_version, label = T, label.box = TRUE, repel = T) + NoLegend()) + 
+  FeaturePlot(int_tom, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(int_tom, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+```{r, fig.height=8.5, fig.width=7}
+p <- FeaturePlot(int_tom, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+
+(DimPlot(int_tom, group.by = anno_version, label = F, alpha = 0.1)) + 
+  guide_area() +
+  p[[1]] + p[[2]] + p[[3]] + p[[4]] +
+    plot_layout(ncol = 2,
+                guides = "collect")
+```
+
+```{r}
+ DotPlot(int_tom, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp."))
+```
+
+```{r,fig.height=4,fig.width=5}
+ DotPlot(int_tom, features = c("N_Res_Genes1",
+              "Solyc08g008410", "Solyc08g082750",
+              "Random_Genes_11","Random_Genes_21","Random_Genes_31")) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = c("N_Res_Genes",
+                     "SlNLP7A","SlNLP7B",
+                     "Random_Genes_1","Random_Genes_2","Random_Genes_3")) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp."))
+ggsave("figs49.svg", width = 5, height = 4)
+```
+
+Endodermis, Exodermis and atrichoblast have good expression of N-responsive genes. Let's focus on these cell types, but also include other cell types.
+
+## Cortex
+
+### Prepare
+
+```{r, fig.width=3.5, fig.height=3.5}
+sub <- "Cortex"
+
+srt_sub <- subset(int_tom, subset = celltype_v1.0 == sub)
+DimPlot(srt_sub, group.by = "seurat_clusters", label = T) + NoLegend()
+
+```
+
+
+```{r}
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.6, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+
+srt_sub <- AddModuleScore(srt_sub, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+
+```{r}
+plot_list[[sub]][["ridge"]] <- srt_sub@meta.data %>%
+  ggplot(aes(x = cytotrace, y = seurat_clusters)) + 
+  geom_density_ridges(alpha = 0.5) 
+
+plot_list[[sub]][["ridge"]]
+```
+
+### Check gene expressions
+
+```{r, fig.height=7, fig.width=8.5}
+plot_list[[sub]][["umap"]] <- (DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(srt_sub, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+plot_list[[sub]][["umap"]]
+```
+
+```{r, fig.height=4, fig.width=14}
+plot_list[[sub]][["correlation"]] <- FeaturePlot(srt_sub, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+plot_list[[sub]][["correlation"]]
+```
+
+```{r, fig.width=7, fig.height=3.5}
+plot_list[[sub]][["DotPlot"]] <- DotPlot(srt_sub, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp.")) +
+  ylab("Sub-clusters") 
+plot_list[[sub]][["DotPlot"]]
+```
+
+## Exodermis
+
+### Prepare
+
+```{r, fig.width=3.5, fig.height=3.5}
+sub <- "Exodermis"
+
+srt_sub <- subset(int_tom, subset = celltype_v1.0 == sub)
+DimPlot(srt_sub, group.by = "seurat_clusters", label = T) + NoLegend()
+
+```
+
+
+```{r}
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.6, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+
+srt_sub <- AddModuleScore(srt_sub, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+
+```{r}
+plot_list[[sub]][["ridge"]] <- srt_sub@meta.data %>%
+  ggplot(aes(x = cytotrace, y = seurat_clusters)) + 
+  geom_density_ridges(alpha = 0.5) 
+
+plot_list[[sub]][["ridge"]]
+```
+
+### Check gene expressions
+
+```{r, fig.height=7, fig.width=8.5}
+plot_list[[sub]][["umap"]] <- (DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(srt_sub, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+plot_list[[sub]][["umap"]]
+```
+
+```{r, fig.height=4, fig.width=14}
+plot_list[[sub]][["correlation"]] <- FeaturePlot(srt_sub, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+plot_list[[sub]][["correlation"]]
+```
+
+```{r, fig.width=7, fig.height=3.5}
+plot_list[[sub]][["DotPlot"]] <- DotPlot(srt_sub, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp.")) +
+  ylab("Sub-clusters") 
+plot_list[[sub]][["DotPlot"]]
+```
+
+No clear sub-populations in exodermis, but as shown before exodermal cells have higher average expression than other cells.
+
+## Endodermis
+
+### Prepare
+
+```{r, fig.width=3.5, fig.height=3.5}
+sub <- "Endodermis"
+
+srt_sub <- subset(int_tom, subset = celltype_v1.0 == sub)
+DimPlot(srt_sub, group.by = "seurat_clusters", label = T) + NoLegend()
+
+```
+
+
+```{r}
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.5, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+
+srt_sub <- AddModuleScore(srt_sub, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+
+```{r}
+plot_list[[sub]][["ridge"]] <- srt_sub@meta.data %>%
+  ggplot(aes(x = cytotrace, y = seurat_clusters)) + 
+  geom_density_ridges(alpha = 0.5) 
+
+plot_list[[sub]][["ridge"]]
+```
+
+### Check gene expressions
+
+```{r, fig.height=7, fig.width=8.5}
+plot_list[[sub]][["umap"]] <- (DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(srt_sub, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+plot_list[[sub]][["umap"]]
+```
+
+```{r, fig.height=4, fig.width=14}
+plot_list[[sub]][["correlation"]] <- FeaturePlot(srt_sub, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+plot_list[[sub]][["correlation"]]
+```
+
+```{r, fig.width=7, fig.height=3.5}
+plot_list[[sub]][["DotPlot"]] <- DotPlot(srt_sub, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp.")) +
+  ylab("Sub-clusters") 
+plot_list[[sub]][["DotPlot"]]
+```
+
+### DE, responsive vs non-responsive
+
+Do DE analysis between responsive and non-responsive subclusters. Use res and non-res subclusters according to the UMAP and gene expression patterns. Note that DE analysis was performed between responsive subclusters and non-responsive mature subclusters (with low CytoTRACE score).
+
+```{r}
+res_subs <- c("0","1","4","5")
+nonres_subs <- c("2")
+rest <- setdiff(unique(srt_sub$seurat_clusters), res_subs)
+
+# Add responsiveness annotation to metadata
+metadata <- metadata %>%
+  dplyr::mutate(celltype_v1.1 = case_when(
+    rownames %in% WhichCells(srt_sub, idents = res_subs) ~ paste0(sub, "_Res"),
+    rownames %in% WhichCells(srt_sub, idents = res_subs, invert = TRUE) ~ paste0(sub, "_NonRes"),
+    TRUE ~ as.character(celltype_v1.1)
+  ))
+
+res <- de_psdbulk(srt_sub, group1 = res_subs, group2 = nonres_subs, alpha = 0.05)
+de_results_list[[paste0(sub, "_", "Res_vs_NonRes")]] <- res
+
+head(res)
+```
+
+Percentage of responsive population
+
+```{r, fig.height=3.6, fig.width=3.6}
+srt_sub@meta.data %>% 
+  group_by(.data[[anno_version]], nitrate) %>%
+  summarise(total_cells = n(),
+            res_cells = sum(seurat_clusters %in% res_subs)) %>%
+  mutate(res_percentage = res_cells / total_cells * 100,
+         nitrate = factor(nitrate, levels = c("1mM","10mM"))) %>% 
+  ggplot(aes(x = .data[[anno_version]], y = res_percentage, fill = nitrate)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.9)) +
+  geom_text(aes(label = res_cells), 
+              position = position_dodge(width = 0.9), 
+              vjust = -0.5, size = 3) +
+  theme_classic() +
+  labs(x = "",
+       y = "Percentage of Responsive Cells (%)") 
+```
+
+```{r, fig.width=3.6, fig.height=3.5}
+plot_list[[sub]][["volcano_res_vs_nonres"]] <- res %>%
+    dplyr::mutate(log10p_cap = pmin(-log10(DESeq2_padj), 50)) %>%
+    ggplot(aes(x = DESeq2_lfc, y = log10p_cap, color = DESeq2_threshold)) + 
+  geom_point(alpha = 0.3, size = 0.5) + 
+  scale_color_manual(values = c(Up = "red", `Down` = "blue",
+    `Not Sig` = "grey")) + 
+  labs(title = "Volcano Plot: Res vs Non-res subclusters",
+    x = "Average Log2 Fold Change", y = "-Log10 Adjusted P-value")
+plot_list[[sub]][["volcano_res_vs_nonres"]]
+```
+
+```{r}
+res %>%
+    group_by(DESeq2_threshold) %>%
+    summarise(n = n())
+```
+
+FM_threshold:
+```{r, fig.width=3.6, fig.height=3.5}
+res %>%
+    dplyr::mutate(log10p_cap = pmin(-log10(FM_padj), 50)) %>%
+    ggplot(aes(x = FM_lfc, y = log10p_cap, color = FM_threshold)) + 
+  geom_point(alpha = 0.3, size = 0.5) + 
+  scale_color_manual(values = c(Up = "red", `Down` = "blue",
+    `Not Sig` = "grey")) + 
+  labs(title = "Volcano Plot: Res vs Non-res subclusters",
+    x = "Average Log2 Fold Change", y = "-Log10 Adjusted P-value")
+```
+
+```{r}
+res %>%
+    group_by(FM_threshold) %>%
+    summarise(n = n())
+```
+
+```{r}
+res <- de_psdbulk(srt_sub, group1 = res_subs, group2 = rest, alpha = 0.05)
+de_results_list[[paste0(sub, "_", "Res_vs_Rest")]] <- res
+
+head(res)
+```
+
+```{r, fig.width=3.6, fig.height=3.5}
+plot_list[[sub]][["volcano_res_vs_rest"]] <- res %>%
+    dplyr::mutate(log10p_cap = pmin(-log10(DESeq2_padj), 50)) %>%
+    ggplot(aes(x = DESeq2_lfc, y = log10p_cap, color = DESeq2_threshold)) + 
+  geom_point(alpha = 0.3, size = 0.5) + 
+  scale_color_manual(values = c(Up = "red", `Down` = "blue",
+    `Not Sig` = "grey")) + 
+  labs(title = "Volcano Plot: Res subclusters vs rest",
+    x = "Average Log2 Fold Change", y = "-Log10 Adjusted P-value")
+plot_list[[sub]][["volcano_res_vs_rest"]]
+```
+
+```{r}
+res %>%
+    group_by(DESeq2_threshold) %>%
+    summarise(n = n())
+```
+
+FM_threshold:
+```{r, fig.width=3.6, fig.height=3.5}
+ res %>%
+    dplyr::mutate(log10p_cap = pmin(-log10(FM_padj), 50)) %>%
+    ggplot(aes(x = FM_lfc, y = log10p_cap, color = FM_threshold)) + 
+  geom_point(alpha = 0.3, size = 0.5) + 
+  scale_color_manual(values = c(Up = "red", `Down` = "blue",
+    `Not Sig` = "grey")) + 
+  labs(title = "Volcano Plot: Res vs Non-res subclusters",
+    x = "Average Log2 Fold Change", y = "-Log10 Adjusted P-value")
+```
+
+```{r}
+res %>%
+    group_by(FM_threshold) %>%
+    summarise(n = n())
+```
+
+### Overrepresentation analysis
+
+```{r}
+res <- de_results_list[[paste0(sub, "_", "Res_vs_NonRes")]]
+# res <- de_results_list[[paste0(sub, "_", "Res_vs_Rest")]] #chose which comparison to use
+
+res_up <- res$gene[res$FM_threshold == "Up"]
+
+#NLP7A and B targets:
+slnlp7a_targets <- readxl::read_excel(paste0(ref_dir, "NLP7_direct_targets_all_by_celltype.xlsx"), sheet = "Endodermis") %>% 
+    filter(TF == "NLP7a", regulation == "Activated") %>% 
+    pull(gene_base)
+slnlp7b_targets <- readxl::read_excel(paste0(ref_dir, "NLP7_direct_targets_all_by_celltype.xlsx"), sheet = "Endodermis") %>% 
+    filter(TF == "NLP7b", regulation == "Activated") %>% 
+    pull(gene_base)
+```
+
+NLP7A and B:
+```{r}
+tibble(
+      cell_type = sub,
+      comparison = c("Enriched_in_Res vs NLP7A", "Enriched_in_Res vs NLP7B"),
+      test_results = list(fisher_overlap_test(res_up, slnlp7a_targets, rownames(srt_sub)),
+     fisher_overlap_test(res_up, slnlp7b_targets, rownames(srt_sub)))
+    )  %>% 
+      unnest(test_results)
+
+```
+
+```{r}
+plot_list[[sub]][["euler"]] <- plot(euler(list(
+  "SlNLP7A" = slnlp7a_targets, 
+  "SlNLP7B" = slnlp7b_targets, 
+  "Up in Res" = res_up
+)),  fills = venn_cols, 
+    quantities = list(fontsize = 8),
+    labels = list(fontsize = 8))
+
+plot_list[[sub]][["euler"]]
+```
+
+### Summary figure
+
+```{r, fig.height=11,fig.width=7}
+
+(plot_list[[sub]][["umap"]][[3]] + ggtitle("") +theme(legend.text = element_text(size = 8), axis.text = element_text(size = 10), axis.title = element_text(size = 10)))+ 
+  (plot_list[[sub]][["umap"]][[4]] + ggtitle("")+theme(legend.text = element_text(size = 8), axis.text = element_text(size = 10), axis.title = element_text(size = 10)))+ 
+  (plot_list[[sub]][["correlation"]][[3]] + ggtitle("")+theme(axis.text = element_text(size = 10), axis.title = element_text(size = 10)))+
+  (plot_list[[sub]][["correlation"]][[4]] + ggtitle("")+theme(axis.text = element_text(size = 10), axis.title = element_text(size = 10)))+
+  (plot_list[[sub]][["DotPlot"]]+theme(legend.position = "top", legend.text = element_text(size = 8), legend.title = element_text(size = 8), axis.text = element_text(size = 10), axis.title = element_text(size = 10))) +
+  (plot_list[[sub]][["volcano_res_vs_nonres"]] + ggtitle("") + guides(color = guide_legend(title = "DE status")) + theme(legend.text = element_text(size = 8), axis.text = element_text(size = 10), axis.title = element_text(size = 10)))+
+  plot_list[[sub]][["euler"]] +
+  plot_layout(design = "AB
+                        CD
+                        EE
+                        FG", heights = c(0.9,0.9,1.3,0.9)) +
+  plot_annotation(title = sub)
+# ggsave("./6.0.Sub-pop_Responsiveness_files/figure-html/unnamed-chunk-44-1.png", width = 7, height = 11, dpi = 300)
+```
+
+## Pericycle
+
+### Prepare
+
+```{r, fig.width=3.5, fig.height=3.5}
+sub <- "Pericycle"
+
+srt_sub <- subset(int_tom, subset = celltype_v1.0 == sub)
+DimPlot(srt_sub, group.by = "seurat_clusters", label = T) + NoLegend()
+
+```
+
+
+```{r}
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.8, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+
+srt_sub <- AddModuleScore(srt_sub, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+
+```{r}
+plot_list[[sub]][["ridge"]] <- srt_sub@meta.data %>%
+  ggplot(aes(x = cytotrace, y = seurat_clusters)) + 
+  geom_density_ridges(alpha = 0.5) 
+
+plot_list[[sub]][["ridge"]]
+```
+
+### Check gene expressions
+
+```{r, fig.height=7, fig.width=8.5}
+plot_list[[sub]][["umap"]] <- (DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(srt_sub, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+plot_list[[sub]][["umap"]]
+```
+
+```{r, fig.height=4, fig.width=14}
+plot_list[[sub]][["correlation"]] <- FeaturePlot(srt_sub, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+plot_list[[sub]][["correlation"]]
+```
+
+```{r, fig.width=7, fig.height=3.5}
+plot_list[[sub]][["DotPlot"]] <- DotPlot(srt_sub, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp.")) +
+  ylab("Sub-clusters") 
+plot_list[[sub]][["DotPlot"]]
+```
+
+
+## Phloem&Procamb
+
+### Prepare
+
+```{r, fig.width=3.5, fig.height=3.5}
+sub <- "Phloem&Procamb"
+
+srt_sub <- subset(int_tom, subset = celltype_v1.0 == sub)
+DimPlot(srt_sub, group.by = "seurat_clusters", label = T) + NoLegend()
+
+```
+
+
+```{r}
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.5, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+
+srt_sub <- AddModuleScore(srt_sub, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+
+```{r}
+plot_list[[sub]][["ridge"]] <- srt_sub@meta.data %>%
+  ggplot(aes(x = cytotrace, y = seurat_clusters)) + 
+  geom_density_ridges(alpha = 0.5) 
+
+plot_list[[sub]][["ridge"]]
+```
+
+### Check gene expressions
+
+```{r, fig.height=7, fig.width=8.5}
+plot_list[[sub]][["umap"]] <- (DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(srt_sub, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+plot_list[[sub]][["umap"]]
+```
+
+```{r, fig.height=4, fig.width=14}
+plot_list[[sub]][["correlation"]] <- FeaturePlot(srt_sub, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+plot_list[[sub]][["correlation"]]
+```
+
+```{r, fig.width=7, fig.height=3.5}
+plot_list[[sub]][["DotPlot"]] <- DotPlot(srt_sub, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp.")) +
+  ylab("Sub-clusters") 
+plot_list[[sub]][["DotPlot"]]
+```
+
+
+## Trichoblast
+
+### Prepare
+
+```{r, fig.width=3.5, fig.height=3.5}
+sub <- "Trichoblast"
+
+srt_sub <- subset(int_tom, subset = celltype_v1.0 == sub)
+DimPlot(srt_sub, group.by = "seurat_clusters", label = T) + NoLegend()
+
+```
+
+
+```{r}
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.5, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+
+srt_sub <- AddModuleScore(srt_sub, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+
+```{r}
+plot_list[[sub]][["ridge"]] <- srt_sub@meta.data %>%
+  ggplot(aes(x = cytotrace, y = seurat_clusters)) + 
+  geom_density_ridges(alpha = 0.5) 
+
+plot_list[[sub]][["ridge"]]
+```
+
+### Check gene expressions
+
+```{r, fig.height=7, fig.width=8.5}
+plot_list[[sub]][["umap"]] <- (DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(srt_sub, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+plot_list[[sub]][["umap"]]
+```
+
+```{r, fig.height=4, fig.width=14}
+plot_list[[sub]][["correlation"]] <- FeaturePlot(srt_sub, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+plot_list[[sub]][["correlation"]]
+```
+
+```{r, fig.width=7, fig.height=3.5}
+plot_list[[sub]][["DotPlot"]] <- DotPlot(srt_sub, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp.")) +
+  ylab("Sub-clusters") 
+plot_list[[sub]][["DotPlot"]]
+```
+
+
+## Atrichoblast
+
+### Prepare
+
+```{r, fig.width=3.5, fig.height=3.5}
+sub <- "Atrichoblast"
+
+srt_sub <- subset(int_tom, subset = celltype_v1.0 == sub)
+DimPlot(srt_sub, group.by = "seurat_clusters", label = T) + NoLegend()
+
+```
+
+
+```{r}
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.5, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+
+srt_sub <- AddModuleScore(srt_sub, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+
+```{r}
+plot_list[[sub]][["ridge"]] <- srt_sub@meta.data %>%
+  ggplot(aes(x = cytotrace, y = seurat_clusters)) + 
+  geom_density_ridges(alpha = 0.5) 
+
+plot_list[[sub]][["ridge"]]
+```
+
+### Check gene expressions
+
+```{r, fig.height=7, fig.width=8.5}
+plot_list[[sub]][["umap"]] <- (DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(srt_sub, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+plot_list[[sub]][["umap"]]
+```
+
+```{r, fig.height=4, fig.width=14}
+plot_list[[sub]][["correlation"]] <- FeaturePlot(srt_sub, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+plot_list[[sub]][["correlation"]]
+```
+
+```{r, fig.width=7, fig.height=3.5}
+plot_list[[sub]][["DotPlot"]] <- DotPlot(srt_sub, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp.")) +
+  ylab("Sub-clusters") 
+plot_list[[sub]][["DotPlot"]]
+```
+
+### DE, responsive vs non-responsive
+
+Do DE analysis between responsive and non-responsive subclusters. Use res and non-res subclusters according to the UMAP and gene expression patterns. Note that DE analysis was performed between responsive subclusters and non-responsive mature subclusters (with low CytoTRACE score).
+
+```{r}
+res_subs <- c("1", "5")
+nonres_subs <- c("3","4","6")
+rest <- setdiff(unique(srt_sub$seurat_clusters), res_subs)
+
+# Add responsiveness annotation to metadata
+metadata <- metadata %>%
+  dplyr::mutate(celltype_v1.1 = case_when(
+    rownames %in% WhichCells(srt_sub, idents = res_subs) ~ paste0(sub, "_Res"),
+    rownames %in% WhichCells(srt_sub, idents = res_subs, invert = TRUE) ~ paste0(sub, "_NonRes"),
+    TRUE ~ as.character(celltype_v1.1)
+  ))
+
+res <- de_psdbulk(srt_sub, group1 = res_subs, group2 = nonres_subs, alpha = 0.05)
+de_results_list[[paste0(sub, "_", "Res_vs_NonRes")]] <- res
+
+head(res)
+```
+
+Percentage of responsive population
+
+```{r, fig.height=3.6, fig.width=3.6}
+srt_sub@meta.data %>% 
+  group_by(.data[[anno_version]], nitrate) %>%
+  summarise(total_cells = n(),
+            res_cells = sum(seurat_clusters %in% res_subs)) %>%
+  mutate(res_percentage = res_cells / total_cells * 100,
+         nitrate = factor(nitrate, levels = c("1mM","10mM"))) %>% 
+  ggplot(aes(x = .data[[anno_version]], y = res_percentage, fill = nitrate)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.9)) +
+  geom_text(aes(label = res_cells), 
+              position = position_dodge(width = 0.9), 
+              vjust = -0.5, size = 3) +
+  theme_classic() +
+  labs(x = "",
+       y = "Percentage of Responsive Cells (%)") 
+```
+
+```{r, fig.width=3.6, fig.height=3.5}
+plot_list[[sub]][["volcano_res_vs_nonres"]] <- res %>%
+    dplyr::mutate(log10p_cap = pmin(-log10(DESeq2_padj), 50)) %>%
+    ggplot(aes(x = DESeq2_lfc, y = log10p_cap, color = DESeq2_threshold)) + 
+  geom_point(alpha = 0.3, size = 0.5) + 
+  scale_color_manual(values = c(Up = "red", `Down` = "blue",
+    `Not Sig` = "grey")) + 
+  labs(title = "Volcano Plot: Res vs Non-res subclusters",
+    x = "Average Log2 Fold Change", y = "-Log10 Adjusted P-value")
+plot_list[[sub]][["volcano_res_vs_nonres"]]
+```
+
+```{r}
+res %>%
+    group_by(DESeq2_threshold) %>%
+    summarise(n = n())
+```
+
+FM_threshold:
+```{r, fig.width=3.6, fig.height=3.5}
+res %>%
+    dplyr::mutate(log10p_cap = pmin(-log10(FM_padj), 50)) %>%
+    ggplot(aes(x = FM_lfc, y = log10p_cap, color = FM_threshold)) + 
+  geom_point(alpha = 0.3, size = 0.5) + 
+  scale_color_manual(values = c(Up = "red", `Down` = "blue",
+    `Not Sig` = "grey")) + 
+  labs(title = "Volcano Plot: Res vs Non-res subclusters",
+    x = "Average Log2 Fold Change", y = "-Log10 Adjusted P-value")
+```
+
+```{r}
+res %>%
+    group_by(FM_threshold) %>%
+    summarise(n = n())
+```
+
+```{r}
+res <- de_psdbulk(srt_sub, group1 = res_subs, group2 = rest, alpha = 0.05)
+de_results_list[[paste0(sub, "_", "Res_vs_Rest")]] <- res
+
+head(res)
+```
+
+```{r, fig.width=3.6, fig.height=3.5}
+plot_list[[sub]][["volcano_res_vs_rest"]] <- res %>%
+    dplyr::mutate(log10p_cap = pmin(-log10(DESeq2_padj), 50)) %>%
+    ggplot(aes(x = DESeq2_lfc, y = log10p_cap, color = DESeq2_threshold)) + 
+  geom_point(alpha = 0.3, size = 0.5) + 
+  scale_color_manual(values = c(Up = "red", `Down` = "blue",
+    `Not Sig` = "grey")) + 
+  labs(title = "Volcano Plot: Res subclusters vs rest",
+    x = "Average Log2 Fold Change", y = "-Log10 Adjusted P-value")
+plot_list[[sub]][["volcano_res_vs_rest"]]
+```
+
+```{r}
+res %>%
+    group_by(DESeq2_threshold) %>%
+    summarise(n = n())
+```
+
+FM_threshold:
+```{r, fig.width=3.6, fig.height=3.5}
+ res %>%
+    dplyr::mutate(log10p_cap = pmin(-log10(FM_padj), 50)) %>%
+    ggplot(aes(x = FM_lfc, y = log10p_cap, color = FM_threshold)) + 
+  geom_point(alpha = 0.3, size = 0.5) + 
+  scale_color_manual(values = c(Up = "red", `Down` = "blue",
+    `Not Sig` = "grey")) + 
+  labs(title = "Volcano Plot: Res vs Non-res subclusters",
+    x = "Average Log2 Fold Change", y = "-Log10 Adjusted P-value")
+```
+
+```{r}
+res %>%
+    group_by(FM_threshold) %>%
+    summarise(n = n())
+```
+
+### Overrepresentation analysis
+
+```{r}
+res <- de_results_list[[paste0(sub, "_", "Res_vs_NonRes")]]
+# res <- de_results_list[[paste0(sub, "_", "Res_vs_Rest")]] #chose which comparison to use
+
+res_up <- res$gene[res$FM_threshold == "Up"]
+
+#NLP7A and B targets:
+slnlp7a_targets <- readxl::read_excel(paste0(ref_dir, "NLP7_direct_targets_all_by_celltype.xlsx"), sheet = "Atrichoblast") %>% 
+    filter(TF == "NLP7a", regulation == "Activated") %>% 
+    pull(gene_base)
+slnlp7b_targets <- readxl::read_excel(paste0(ref_dir, "NLP7_direct_targets_all_by_celltype.xlsx"), sheet = "Atrichoblast") %>% 
+    filter(TF == "NLP7b", regulation == "Activated") %>% 
+    pull(gene_base)
+```
+
+NLP7A and B:
+```{r}
+tibble(
+      cell_type = sub,
+      comparison = c("Enriched_in_Res vs NLP7A", "Enriched_in_Res vs NLP7B"),
+      test_results = list(fisher_overlap_test(res_up, slnlp7a_targets, rownames(srt_sub)),
+     fisher_overlap_test(res_up, slnlp7b_targets, rownames(srt_sub)))
+    )  %>% 
+      unnest(test_results)
+
+```
+
+```{r}
+plot_list[[sub]][["euler"]] <- plot(euler(list(
+  "SlNLP7A" = slnlp7a_targets, 
+  "SlNLP7B" = slnlp7b_targets, 
+  "Up in Res" = res_up
+)),  fills = venn_cols, 
+    quantities = list(fontsize = 8),
+    labels = list(fontsize = 8))
+
+plot_list[[sub]][["euler"]] 
+```
+
+### Summary figure
+
+```{r, fig.height=11,fig.width=7}
+
+(plot_list[[sub]][["umap"]][[3]] + ggtitle("") +theme(legend.text = element_text(size = 8), axis.text = element_text(size = 10), axis.title = element_text(size = 10)))+ 
+  (plot_list[[sub]][["umap"]][[4]] + ggtitle("")+theme(legend.text = element_text(size = 8), axis.text = element_text(size = 10), axis.title = element_text(size = 10)))+ 
+  (plot_list[[sub]][["correlation"]][[3]] + ggtitle("")+theme(axis.text = element_text(size = 10), axis.title = element_text(size = 10)))+
+  (plot_list[[sub]][["correlation"]][[4]] + ggtitle("")+theme(axis.text = element_text(size = 10), axis.title = element_text(size = 10)))+
+  (plot_list[[sub]][["DotPlot"]]+theme(legend.position = "top", legend.text = element_text(size = 8), legend.title = element_text(size = 8), axis.text = element_text(size = 10), axis.title = element_text(size = 10))) +
+  (plot_list[[sub]][["volcano_res_vs_nonres"]] + ggtitle("") + guides(color = guide_legend(title = "DE status")) + theme(legend.text = element_text(size = 8), axis.text = element_text(size = 10), axis.title = element_text(size = 10)))+
+  plot_list[[sub]][["euler"]] +
+  plot_layout(design = "AB
+                        CD
+                        EE
+                        FG", heights = c(0.9,0.9,1.3,0.9)) +
+  plot_annotation(title = sub)
+
+```
+
+
+## Xylem
+
+### Prepare
+
+```{r, fig.width=3.5, fig.height=3.5}
+sub <- "Xylem"
+
+srt_sub <- subset(int_tom, subset = celltype_v1.0 == sub)
+DimPlot(srt_sub, group.by = "seurat_clusters", label = T) + NoLegend()
+
+```
+
+
+```{r}
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.6, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+
+srt_sub <- AddModuleScore(srt_sub, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+
+```{r}
+plot_list[[sub]][["ridge"]] <- srt_sub@meta.data %>%
+  ggplot(aes(x = cytotrace, y = seurat_clusters)) + 
+  geom_density_ridges(alpha = 0.5) 
+
+plot_list[[sub]][["ridge"]]
+```
+
+### Check gene expressions
+
+```{r, fig.height=7, fig.width=8.5}
+plot_list[[sub]][["umap"]] <- (DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(srt_sub, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+plot_list[[sub]][["umap"]]
+```
+
+```{r, fig.height=4, fig.width=14}
+plot_list[[sub]][["correlation"]] <- FeaturePlot(srt_sub, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+plot_list[[sub]][["correlation"]]
+```
+
+```{r, fig.width=7, fig.height=3.5}
+plot_list[[sub]][["DotPlot"]] <- DotPlot(srt_sub, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp.")) +
+  ylab("Sub-clusters") 
+plot_list[[sub]][["DotPlot"]]
+```
+
+
+## Root Cap
+
+### Prepare
+
+```{r, fig.width=3.5, fig.height=3.5}
+sub <- "Root Cap"
+
+srt_sub <- subset(int_tom, subset = celltype_v1.0 == sub)
+DimPlot(srt_sub, group.by = "seurat_clusters", label = T) + NoLegend()
+
+```
+
+
+```{r}
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.6, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+
+srt_sub <- AddModuleScore(srt_sub, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+
+```{r}
+plot_list[[sub]][["ridge"]] <- srt_sub@meta.data %>%
+  ggplot(aes(x = cytotrace, y = seurat_clusters)) + 
+  geom_density_ridges(alpha = 0.5) 
+
+plot_list[[sub]][["ridge"]]
+```
+
+### Check gene expressions
+
+```{r, fig.height=7, fig.width=8.5}
+plot_list[[sub]][["umap"]] <- (DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(srt_sub, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+plot_list[[sub]][["umap"]]
+```
+
+```{r, fig.height=4, fig.width=14}
+plot_list[[sub]][["correlation"]] <- FeaturePlot(srt_sub, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+plot_list[[sub]][["correlation"]]
+```
+
+```{r, fig.width=7, fig.height=3.5}
+plot_list[[sub]][["DotPlot"]] <- DotPlot(srt_sub, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp.")) +
+  ylab("Sub-clusters") 
+plot_list[[sub]][["DotPlot"]]
+```
+
+
+## Meristematic
+
+### Prepare
+
+```{r, fig.width=3.5, fig.height=3.5}
+sub <- "Meristematic"
+
+srt_sub <- subset(int_tom, subset = celltype_v1.0 == sub)
+DimPlot(srt_sub, group.by = "seurat_clusters", label = T) + NoLegend()
+
+```
+
+
+```{r}
+srt_sub$orig.seurat_clusters <- srt_sub$seurat_clusters
+DefaultAssay(srt_sub) <- "RNA"
+srt_sub <- FindVariableFeatures(srt_sub, verbose = FALSE)
+srt_sub <- ScaleData(srt_sub, verbose = FALSE)
+srt_sub <- RunPCA(srt_sub, verbose = FALSE)
+srt_sub <- FindNeighbors(srt_sub, dims = 1:50, verbose = FALSE)
+srt_sub <- FindClusters(srt_sub, resolution = 0.6, verbose = FALSE)
+srt_sub <- RunUMAP(srt_sub, dims = 1:50, verbose = FALSE)
+
+srt_sub <- AddModuleScore(srt_sub, features = list(sl_n_res_genes), name = "N_Res_Genes", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+srt_sub <- AddModuleScore(srt_sub, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+
+```{r, fig.height=7, fig.width=8.5}
+(DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+    plot_layout(ncol = 2)
+```
+
+
+```{r}
+plot_list[[sub]][["ridge"]] <- srt_sub@meta.data %>%
+  ggplot(aes(x = cytotrace, y = seurat_clusters)) + 
+  geom_density_ridges(alpha = 0.5) 
+
+plot_list[[sub]][["ridge"]]
+```
+
+### Check gene expressions
+
+```{r, fig.height=7, fig.width=8.5}
+plot_list[[sub]][["umap"]] <- (DimPlot(srt_sub, group.by = "orig.seurat_clusters", label = T,  repel = T) + NoLegend()) + (DimPlot(srt_sub,
+    group.by = "seurat_clusters", label = T, repel = T) + NoLegend()) + 
+  FeaturePlot(srt_sub, "cytotrace", cols = c("lightyellow", "red"), alpha = 0.5) +
+  FeaturePlot(srt_sub, "N_Res_Genes1", alpha = 0.5) +
+    plot_layout(ncol = 2)
+plot_list[[sub]][["umap"]]
+```
+
+```{r, fig.height=4, fig.width=14}
+plot_list[[sub]][["correlation"]] <- FeaturePlot(srt_sub, features = c( "cytotrace","N_Res_Genes1"), blend = TRUE, cols = c("lightgrey", "#DC3220", "#005AB5"))
+plot_list[[sub]][["correlation"]]
+```
+
+```{r, fig.width=7, fig.height=3.5}
+plot_list[[sub]][["DotPlot"]] <- DotPlot(srt_sub, features = features) + 
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  scale_x_discrete(labels = features_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("") +
+  guides(color = guide_colorbar(title = "Avg. Exp./Dev.Scores"),
+    size = guide_legend(title = "Per. Exp.")) +
+  ylab("Sub-clusters") 
+plot_list[[sub]][["DotPlot"]]
+```
+
+
+## save above
+
+```{r}
+metadata <- column_to_rownames(metadata, var = "rownames")
+celltype_levels_sl_v1.1 <- c("Meristematic", "Root Cap", "Atrichoblast_Res", "Atrichoblast_NonRes", "Trichoblast",  "Exodermis","Cortex", "Endodermis_Res","Endodermis_NonRes", "Pericycle", "Phloem&Procamb", "Xylem")
+
+if (identical(rownames(metadata), colnames(int_tom))) {
+  int_tom@meta.data <- metadata
+  Idents(int_tom) <- "celltype_v1.1"
+  levels(int_tom) <- celltype_levels_sl_v1.1
+
+} else {
+  stop("Metadata and Seurat object cell names do not match!")
+}
+```
+
+also make a simple version which we focus on only three cell-types-of-interest.
+
+```{r}
+if (saverds) writexl::write_xlsx(de_results_list, path = paste0(results_dir,"Responsive_int_tom_DE_results_all.xlsx"))
+
+if (saverds) saveRDS(int_tom, file = paste0(results_dir, "int_tom_subpop_6.0.rds"))
+if (saverds) saveRDS(plot_list, file = paste0(results_dir, "6.0.Sub_pop_tomato_plot_list.rds"))
+```
+
+
+```{r, fig.height=3.6, fig.width=4}
+int_tom@meta.data %>% 
+  filter(celltype_v1.0 %in% c("Atrichoblast", "Endodermis")) %>%
+  separate(celltype_v1.1, into = c("celltype", "response"), sep = "_", remove = FALSE) %>%
+  group_by(celltype_v1.0, nitrate) %>%
+  summarise(total_cells = n(),
+            res_cells = sum(response == "Res")) %>%
+  mutate(res_percentage = res_cells / total_cells * 100,
+         nitrate = factor(nitrate, levels = c("1mM","10mM"))) %>% 
+  ggplot(aes(x = celltype_v1.0, y = res_percentage, fill = nitrate)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  geom_text(aes(label = res_cells), 
+            position = position_dodge(width = 0.9), 
+            vjust = -0.5, size = 3) +
+  labs(x = "",
+       y = "Percentage of Responsive Cells (%)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```

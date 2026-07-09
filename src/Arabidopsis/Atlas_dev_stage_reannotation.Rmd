@@ -1,0 +1,210 @@
+---
+title: "Atlas_dev_stage_reannotation"
+author: "ZD-modified from Nolan2023"
+date: "`r format(Sys.time(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+Re-annotate Shanhan2022 Root atals Seurat object (GSE152766_Root_Atlas_seu4.rds.gz) developmental stages, modified from Nolan2023 https://github.com/tmnolan/Brassinosteroid-gene-regulatory-networks-at-cellular-resolution/blob/main/Atlas_dev_stage_reannotation.ipynb
+
+```{r}
+suppressMessages(library(Seurat))
+suppressMessages(library(ggplot2))
+suppressMessages(library(dplyr))
+
+sessionInfo()
+```
+
+## Load root atlas downloaded from GEO:GSE152766
+
+```{r}
+rc.integrated <- readRDS('/ei/projects/e/e3181584-e0b7-4730-b687-04681969c2a3/data/references/Root_Atlas_seu4.rds')
+```
+
+## Developmental stage reannotation
+
+```{r}
+## Load dev stage annotations from Shahan and Hsu et al. 2022
+ref <- rc.integrated$time.anno
+```
+
+```{r}
+## Time zone annotation based on Brady et al. 2007
+brady <- gsub("-.*$","",rc.integrated$Long.ID.P)
+```
+
+```{r}
+table(brady)
+```
+
+```{r}
+## Merge dev stage annotations from Shahan and Hsu et al. 2022, Li et al. 2016, and Brady et al. 2007)
+com3 <- paste0(rc.integrated$time.anno,"_", rc.integrated$timezone.ID.P,"_", brady)
+```
+
+```{r}
+table(com3)
+```
+
+```{r}
+## If Shahan&Hsu, Li and Brady annotations are all meristem, then annotated as proliferation domain.  
+meri_idx <- as.numeric(which(com3=="Meristem_Meristem_Meri"))
+## If Shahan&Hsu and Brady annotations are meristem, but Li annotation is elongation, then annotated as transition domian. 
+trans_idx <- as.numeric(which(com3=="Meristem_Elongation_Meri"))
+## If Shahan&Hsu annotation is meristem, but Li and Brady annotations are elongation, then annotated as elongation. 
+elong_idx <- as.numeric(which(com3=="Meristem_Elongation_Elong"))
+```
+
+```{r}
+ref[which(ref=="Meristem")] = "Unknown"
+```
+
+```{r}
+ref[meri_idx] <- "Proliferation Domain"
+ref[trans_idx] <- "Transition Domain"
+ref[elong_idx] <- "Elongation"
+```
+
+```{r}
+table(ref)
+```
+
+```{r}
+## Cells that doesn't have annotation after reannotation
+unknown_idx <- which(ref=="Unknown")
+```
+
+```{r}
+rc.integrated$tz.ref.anno <- ref
+```
+
+```{r}
+# Plot time
+options(repr.plot.width=10, repr.plot.height=8)
+DimPlot(rc.integrated, reduction = "umap", group.by = "tz.ref.anno"
+        , order = c("Unknown", "Distal Columella","Proximal Columella","Distal Lateral Root Cap","Proximal Lateral Root Cap","Maturation","Elongation", "Transition Domain", "Proliferation Domain"),
+        cols = c('#ffffcc','#c2e699','#78c679','#238443', "#deebf7", "#3182bd", '#fee0d2','#de2d26', '#cccccc'))
+```
+
+```{r}
+# Plot time
+options(repr.plot.width=10, repr.plot.height=8)
+DimPlot(rc.integrated, reduction = "umap", group.by = "tz.ref.anno"
+        , order = c("Unknown","Distal Columella","Proximal Columella","Distal Lateral Root Cap","Proximal Lateral Root Cap", "Maturation","Elongation", "Transition Domain", "Proliferation Domain"),
+        cols = c('#cccccc','#cccccc','#cccccc','#cccccc','#cccccc','#cccccc','#cccccc','#cccccc','#ff9900'))
+```
+
+## Build reference profiles from annotated cells for annotation of unknown cells
+
+```{r}
+# Extract integrated (batch-corrected) expression matrix
+afm <- rc.integrated@assays$integrated@data
+
+# Pool (average) expression values of each grouping
+new_ref <- matrix(nrow=nrow(afm), ncol = 0)
+for (i in 1:8) {
+m <- afm[,which(rc.integrated$tz.ref.anno==as.character(unique(rc.integrated$tz.ref.anno[which(rc.integrated$tz.ref.anno!="Unknown")]))[i])]
+new_ref <- cbind(new_ref, rowSums(m)/ncol(m))
+}
+colnames(new_ref) <- as.character(unique(rc.integrated$tz.ref.anno[which(rc.integrated$tz.ref.anno!="Unknown")]))
+gene.var <- apply(new_ref,1,var)
+
+# Select top 200 highly variable genes 
+new_ref_sub <- new_ref[names(sort(gene.var,decreasing = TRUE)[1:200]),]
+
+# Merge newly-built reference with atlas
+
+merge.rownames <- function (x,y){
+  dat <- merge(x = x, y = y, by = "row.names")
+  rownames(dat) <- dat$Row.names
+  dat <- dat[,-1]
+  return(dat)
+}
+
+nr <- Reduce(merge.rownames, list(new_ref_sub,afm[,unknown_idx])) 
+nr <- as.matrix(nr)
+```
+
+```{r}
+nr <- Reduce(merge.rownames, list(new_ref_sub,afm[,unknown_idx])) 
+nr <- as.matrix(nr)
+```
+
+```{r}
+nr <- nr[,-c(3,4,7,8)]
+```
+
+```{r}
+# Correlation-based annotation using newly-built references
+nr_label=colnames(new_ref)[-c(3,4,7,8)]
+nr_stat <- suppressWarnings(sapply(5:ncol(nr), function(i) sapply(1:4, function(j) cor.test(nr[,i],nr[,j],method = "pearson")[c(3,4)])))
+nr_cor <- nr_stat[seq(2,nrow(nr_stat),2),]
+nr_pvalue <- nr_stat[seq(1,nrow(nr_stat)-1,2),]                                                                                                        
+nr_max <- sapply(1:(ncol(nr)-4), function(i) max(as.numeric(nr_cor[,i])))
+nr_ident <- sapply(1:(ncol(nr)-4), function(i) nr_label[which(as.numeric(nr_cor[,i])==max(as.numeric(nr_cor[,i])))])
+nr_maxp <- sapply(1:(ncol(nr)-4), function(i) as.numeric(nr_pvalue[,i])[which(as.numeric(nr_cor[,i])==max(as.numeric(nr_cor[,i])))])                     
+names(nr_max) <- nr_ident
+anno <- as.character(nr_ident)
+#rc.integrated$tz.anno.cor.P <- as.numeric(nr_max)
+#rc.integrated$tz.anno.pvalue.P <- as.numeric(nr_maxp)
+```
+
+```{r}
+rc.integrated$tz.anno.P <- rc.integrated$tz.ref.anno
+rc.integrated$tz.anno.P[unknown_idx] = anno
+```
+
+```{r}
+# Plot time
+options(repr.plot.width=10, repr.plot.height=8)
+DimPlot(rc.integrated, reduction = "umap", group.by = "tz.anno.P"
+        , order = c("Unknown", "Distal Columella","Proximal Columella","Distal Lateral Root Cap","Proximal Lateral Root Cap","Maturation","Elongation", "Transition Domain", "Proliferation Domain"),
+        cols = c('#ffffcc','#c2e699','#78c679','#238443', "#deebf7", "#3182bd", '#fee0d2','#de2d26', '#cccccc'))
+```
+
+```{r}
+table(paste0(rc.integrated$tz.anno.P,"_",rc.integrated$celltype.anno.crude))
+```
+
+```{r}
+rc.integrated$time.anno.Li <- as.character(rc.integrated$tz.anno.P)
+```
+
+## Assign QC cells to proliferation domain
+
+```{r}
+idx <- as.numeric(which(rc.integrated$celltype.anno == "Quiescent Center"))
+```
+
+```{r}
+rc.integrated$time.anno.Li[idx] <- "Proliferation Domain"
+```
+
+```{r}
+table(rc.integrated$time.anno.Li)
+```
+
+```{r}
+# Plot time
+options(repr.plot.width=10, repr.plot.height=8)
+DimPlot(rc.integrated, reduction = "umap", group.by = "time.anno.Li"
+        , order = c("Distal Columella","Proximal Columella","Distal Lateral Root Cap","Proximal Lateral Root Cap","Maturation","Elongation", "Transition Domain", "Proliferation Domain"),
+        cols = c('#ffffcc','#c2e699','#78c679','#238443', "#deebf7", "#3182bd", '#fee0d2','#de2d26'))
+```
+
+## Save re-annotated object
+
+```{r}
+saveRDS(rc.integrated, file = "/ei/projects/e/e3181584-e0b7-4730-b687-04681969c2a3/data/references/Root_Atlas_seu4_reannotated.rds")
+```

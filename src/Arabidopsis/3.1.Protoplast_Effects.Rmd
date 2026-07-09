@@ -1,0 +1,422 @@
+---
+title: '3.1 Effects of keeping/removing protoplasting-affected genes on datasets'
+author: "ZD"
+date: "`r format(Sys.time(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE)
+```
+
+Aim:  
+
+Comparing if the presence of protoplasting-affected genes strongly affects clustering and cell type annotation.
+
+Input:  
+
+1. Annotated datasets with protoplasting affected genes retained
+   * `arab_annotated_2.2`
+2. Label transferred seurat object with protoplasting affected genes removed
+  * `int_arab_transfer_pr_3.0`
+3. Genes whose expression are strongly affected during protoplasting
+   * Markers_Curated.xlsx (sheet: Protoplast_denyer2019S1), filtered with q_value < 0.05 & abs(Log2FC) > 2
+
+## 0. Load
+
+```{r, message=FALSE}
+# Load packages and functions
+suppressMessages({
+  library(patchwork)
+  library(org.At.tair.db)
+  library(knitr)
+  library(Seurat)
+  library(ggalluvial)
+  library(ggVennDiagram)
+  library(pheatmap)
+  library(UpSetR)
+  library(gprofiler2)
+  library(clusterProfiler)
+  library(plotly)
+  library(tidyverse)
+})
+source('../Functions.R')
+theme_set(theme_classic())
+# Set parameters
+saverds <- TRUE
+anno_version <- "celltype_v1.1"
+
+# Define sample and cell type orders
+samples_order <- c("anac032_1mM_1", "anac032_1mM_2", "anac032_10mM_1", "anac032_10mM_2", "Col0_1mM_1", "Col0_1mM_2", "Col0_10mM_1", "Col0_10mM_2", "nlp7_1mM_2", "nlp7_10mM_1", "nlp7_10mM_2")
+celltype_levels <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Cortex", "Endodermis", "Pericycle", "Procambium", "Phloem", "Xylem")
+```
+
+## 1. Annotation of the dataset without protoplast genes
+
+```{r}
+int_arab_v3 <- readRDS(file = paste0("../../results/int_arab_transfer_pr_3.0.rds"))
+DefaultAssay(int_arab_v3) <- "SCT"
+int_arab_v3 <- FindClusters(int_arab_v3, resolution = 0.4)
+```
+
+```{r, fig.width=9, fig.height=4}
+meta <- int_arab_v3@meta.data %>%
+    as.data.frame() %>%
+    dplyr::select(seurat_clusters, celltype.shahan)
+
+p1 <- ggplot(meta, aes(fill = celltype.shahan, x = seurat_clusters)) + 
+  geom_bar() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p2 <- ggplot(meta, aes(fill = celltype.shahan, x = seurat_clusters)) + 
+  geom_bar(position = "fill") +
+  ylab("Percentage") + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p1 + p2 + plot_layout(guides = "collect")
+```
+
+```{r}
+ggplotly(p2)
+```
+
+```{r, fig.width=9, fig.height=4}
+meta <- int_arab_v3@meta.data %>%
+    as.data.frame() %>%
+    dplyr::select(seurat_clusters, time.anno.Li)
+
+p1 <- ggplot(meta, aes(fill = time.anno.Li, x = seurat_clusters)) + 
+  geom_bar() + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p2 <- ggplot(meta, aes(fill = time.anno.Li, x = seurat_clusters)) + 
+  geom_bar(position = "fill") +
+  ylab("Percentage") + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p1 + p2 + plot_layout(guides = "collect")
+```
+
+```{r}
+ggplotly(p2)
+```
+
+```{r}
+Idents(int_arab_v3) <- "seurat_clusters"
+int_arab_v3 <- RenameIdents(int_arab_v3,
+                            "0" = "Pericycle",
+                            "1" = "Root Cap",
+                            "2" = "Trichoblast",
+                            "3" = "Root Cap",
+                            "4" = "Procambium",
+                            "5" = "Pericycle",
+                            "6" = "Cortex",
+                            "7" = "Procambium",
+                            "8" = "Phloem",
+                            "9" = "Meristematic",
+                            "10" = "Xylem",
+                            "11" = "Trichoblast",
+                            "12" = "Cortex",
+                            "13" = "Root Cap",
+                            "14" = "Atrichoblast",
+                            "15" = "Endodermis",
+                            "16" = "Root Cap", 
+                            "17" = "Pericycle", 
+                            "18" = "Endodermis",
+                            "19" = "Procambium",
+                            "20" = "Meristematic",
+                            "21" = "Cortex",
+                            "22" = "Xylem",
+                            "23" = "Meristematic",
+                            "24" = "Atrichoblast",
+                            "25" = "Trichoblast",
+                            "26" = "Phloem"
+)
+levels(int_arab_v3) <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast",
+                                               "Cortex", "Endodermis", "Pericycle", 
+                                               "Procambium",  "Phloem", "Xylem")
+int_arab_v3$celltype_v3 <- Idents(int_arab_v3)
+```
+
+```{r, fig.width=7.2, fig.height=4.5}
+(DimPlot(int_arab_v3,label = T,label.box = T,repel = T) + NoLegend()) +
+  (DimPlot(int_arab_v3, group.by = "seurat_clusters", label = T, label.box = T,repel = T) + NoLegend())
+```
+
+known markers
+```{r, fig.width=12,fig.height=6.3}
+DefaultAssay(int_arab_v3) <- "RNA"
+
+curated_markers <- readxl::read_excel("../../references/Markers_Curated.xlsx", sheet = "CellType") %>%
+    filter(!is.na(CellGroup)) %>%
+    filter(!duplicated(GeneID)) %>%
+    filter(GeneID %in% rownames(int_arab_v3)) %>%
+    rownames_to_column(var = "Number") %>%
+    dplyr::mutate(Number = as.numeric(row_number()))
+
+# add delimiter to separate cell types
+celltype_delimiter <- c()
+for (i in unique(curated_markers$CellGroup)) {
+    celltype_delimiter <- c(celltype_delimiter, 0.5 + as.numeric(max(curated_markers$Number[curated_markers$CellGroup ==
+        i])))
+}
+
+DotPlot(object = int_arab_v3, features = curated_markers$GeneID) + 
+  scale_color_distiller(palette = "RdYlBu") +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 9),
+        legend.position = "top", axis.title.x = element_blank(), axis.title.y = element_blank()) +
+  scale_x_discrete(labels = curated_markers$GeneName) + 
+  geom_vline(xintercept = celltype_delimiter,linetype = 3) + 
+  geom_text(data = curated_markers %>%
+    dplyr::group_by(CellGroup) %>%
+    dplyr::summarise(midpoint = (min(Number) + max(Number))/2), 
+    aes(x = midpoint,y = Inf, label = CellGroup)) + 
+  coord_cartesian(clip = "off")
+```
+
+## 2. Compare
+Use wild-type Col-0 samples processed with (v2) and without (v3) protoplast genes to compare clustering and annotation. 
+
+```{r}
+wt_v3 <- subset(int_arab_v3, subset = genotype == "Col0")
+rm(int_arab_v3)
+
+int_arab.transfer <- readRDS(file = paste0("../../results/arab_annotated_2.2.rds"))
+wt_v2 <- subset(int_arab.transfer, subset = genotype == "Col0")
+rm(int_arab.transfer)
+```
+
+```{r, fig.width=7.2, fig.height=7}
+p1 <- DimPlot(wt_v2, group.by = "celltype_v1.1", label = T, repel = T, label.box = T) + NoLegend() + ggtitle('WT with protoplast genes')
+p2 <- DimPlot(wt_v2, group.by = "seurat_clusters", label = T, repel = T, label.box = T) + NoLegend() + ggtitle('WT with protoplast genes')
+
+p3 <- DimPlot(wt_v3, group.by= "celltype_v3", label = T, repel = T, label.box = T) + NoLegend() + ggtitle('WT without protoplast genes')
+p4 <- DimPlot(wt_v3, group.by= "seurat_clusters", label = T, repel = T, label.box = T) + NoLegend() + ggtitle('WT without protoplast genes')
+
+p1 + p2 + p3 + p4+ plot_layout(ncol = 2)
+```
+Add cluster information from v3 to v2, set cells not present to NA
+```{r}
+wt_v2@meta.data$seurat_clusters_v3 <- wt_v3$seurat_clusters[match(rownames(wt_v2@meta.data), rownames(wt_v3@meta.data))]
+wt_v2@meta.data$celltype_from_v3 <- wt_v3$celltype_v3[match(rownames(wt_v2@meta.data), rownames(wt_v3@meta.data))]
+
+wt_v3@meta.data$seurat_clusters_v2 <- wt_v2$seurat_clusters[match(rownames(wt_v3@meta.data), rownames(wt_v2@meta.data))]
+wt_v3@meta.data$celltype_from_v2 <- wt_v2$celltype_v1.1[match(rownames(wt_v3@meta.data), rownames(wt_v2@meta.data))]
+
+```
+
+how many cells are overlapping between two datasets (as different cells might be removed during doublet removal)?
+```{r}
+overlap_cells <- intersect(colnames(wt_v2), colnames(wt_v3))
+print(paste0("Overlapping cells: ", length(overlap_cells)," out of ",ncol(wt_v2)))
+```
+
+```{r, fig.width=7.2, fig.height=7}
+(DimPlot(wt_v2, group.by = "celltype_v1.1", label = T, repel = T, label.box = T) + NoLegend() + ggtitle("v2 UMAP, v2 cell type"))+
+  (DimPlot(wt_v2, group.by = "celltype_from_v3", label = T, repel = T, label.box = T) + NoLegend() + ggtitle("v2 UMAP, v3 cell types"))+
+  (DimPlot(wt_v3, group.by = "celltype_from_v2", label = T, repel = T, label.box = T) + NoLegend() + ggtitle("v3 UMAP, v2 cell types")) +
+  (DimPlot(wt_v3, group.by = "celltype_v3", label = T, repel = T, label.box = T) + NoLegend() + ggtitle("v3 UMAP, v3 cell type"))
+  
+```
+
+```{r}
+wt_v3@meta.data %>% 
+  ggplot(aes(x = seurat_clusters, fill = seurat_clusters_v2)) +
+  geom_bar(position = "fill") +
+  ylab("Proportion") +
+  xlab("Seurat clusters (v3)") +
+  ggtitle("Proportion of v2 clusters in v3 clusters") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+```
+
+Plot percentage of cell types in each v3 cluster
+```{r}
+wt_v3@meta.data %>% 
+  ggplot(aes(x = seurat_clusters, fill = celltype_from_v2)) +
+  geom_bar(position = "fill") +
+  ylab("Proportion") +
+  xlab("Seurat clusters (v3)") +
+  ggtitle("Proportion of cell types in each v3 cluster") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+Number of clusters with dominant cell type annotation from v2 (>70%)
+```{r}
+wt_v3@meta.data %>% 
+  group_by(seurat_clusters, celltype_from_v2) %>% 
+  summarise(n = n(), .groups = "drop") %>% 
+  group_by(seurat_clusters) %>% 
+  mutate(prop = n / sum(n)) %>% 
+  filter(prop > 0.7) %>% 
+  ungroup() %>% 
+  print(n = Inf)
+```
+
+So most v3 clusters have a dominant cell type annotation from v2, suggesting that removing protoplast genes did not drastically change the clustering.
+
+Also cell type annotations between v2 and v3 are very similar
+```{r}
+wt_v3@meta.data %>% 
+  ggplot(aes(x = celltype_v3, fill = celltype_from_v2)) +
+  geom_bar(position = "fill") +
+  ylab("Proportion") +
+  xlab("celltype_v3") +
+  ggtitle("Proportion of v2 cell types in v3 annotation") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+## alluvial diagram
+
+Draw alluvial diagrams to visualise correspondence of cell clusters and identifies between datasets with and without protoplast genes.
+
+```{r}
+wt_v2_meta <- wt_v2@meta.data %>% rownames_to_column("Cell") %>% select(Cell,seurat_clusters_v2 = seurat_clusters, celltype_v2 = celltype_v1.1, label_transfer_v2 = celltype.shahan) %>% 
+  dplyr::mutate(label_transfer_v2 = case_when(
+    label_transfer_v2 %in% c("Xylem Pole Pericycle", "Phloem Pole Pericycle") ~ "Pericycle",
+    label_transfer_v2 %in% c("Protophloem", "Metaphloem & Companion Cell") ~ "Phloem",
+    label_transfer_v2 %in% c("Lateral Root Cap") ~ "LRC",
+    label_transfer_v2 %in% c("Protoxylem", "Metaxylem") ~ "Xylem",
+    label_transfer_v2 %in% c("Quiescent Center") ~ "QC",
+    TRUE ~ label_transfer_v2
+  ))
+wt_v3_meta <- wt_v3@meta.data %>% rownames_to_column("Cell") %>% select(Cell,seurat_clusters_v3 = seurat_clusters, celltype_v3, label_transfer_v3 = celltype.shahan) %>% 
+  dplyr::mutate(label_transfer_v3 = case_when(
+    label_transfer_v3 %in% c("Xylem Pole Pericycle", "Phloem Pole Pericycle") ~ "Pericycle",
+    label_transfer_v3 %in% c("Protophloem", "Metaphloem & Companion Cell") ~ "Phloem",
+    label_transfer_v3 %in% c("Lateral Root Cap") ~ "LRC",
+    label_transfer_v3 %in% c("Protoxylem", "Metaxylem") ~ "Xylem",
+    label_transfer_v3 %in% c("Quiescent Center") ~ "QC",
+    TRUE ~ label_transfer_v3
+  ))
+
+alluvial_data_cluster <- full_join(wt_v2_meta,wt_v3_meta, by = "Cell") %>%
+  group_by(seurat_clusters_v3, seurat_clusters_v2) %>%
+  summarise(Freq = n(), .groups = "drop") %>% 
+  dplyr::mutate(
+    seurat_clusters_v3 = fct_na_value_to_level(seurat_clusters_v3, level = "NA"),
+    seurat_clusters_v2 = fct_na_value_to_level(seurat_clusters_v2, level = "NA")
+  )
+
+alluvial_data_labels <- full_join(wt_v2_meta,wt_v3_meta, by = "Cell") %>%
+  group_by(label_transfer_v3, label_transfer_v2) %>%
+  summarise(Freq = n(), .groups = "drop") %>% 
+  dplyr::mutate(
+    label_transfer_v3 = fct_na_value_to_level(label_transfer_v3, level = "NA"),
+    label_transfer_v2 = fct_na_value_to_level(label_transfer_v2, level = "NA")
+  )
+
+alluvial_data_celltype <- full_join(wt_v2_meta,wt_v3_meta, by = "Cell") %>%
+  group_by(celltype_v3, celltype_v2) %>%
+  summarise(Freq = n(), .groups = "drop") %>% 
+  dplyr::mutate(
+    celltype_v3 = fct_na_value_to_level(celltype_v3, level = "NA"),
+    celltype_v2 = fct_na_value_to_level(celltype_v2, level = "NA")
+  )
+```
+
+```{r, fig.height=5, fig.width=6}
+ggplot(alluvial_data_cluster,
+       aes(y = Freq, axis1 = seurat_clusters_v3, axis2 = seurat_clusters_v2)) +
+  geom_alluvium(aes(fill = seurat_clusters_v3)) +
+  geom_stratum(width = 1/8, fill = "gray95", color = "black") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum))) +
+  scale_x_discrete(limits = c("seurat_clusters_v3", "seurat_clusters_v2"), expand = c(.05, .05)) +
+  ggtitle("Clustering correspondence between v3 and v2") 
+```
+```{r, fig.height=5, fig.width=6}
+ggplot(alluvial_data_labels,
+       aes(y = Freq, axis1 = label_transfer_v3, axis2 = label_transfer_v2)) +
+  geom_alluvium(aes(fill = label_transfer_v3)) +
+  geom_stratum(width = 1/8, fill = "gray95", color = "black") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum))) +
+  scale_x_discrete(limits = c("label_transfer_v3", "label_transfer_v2"), expand = c(.05, .05)) +
+  ggtitle("Label transfer predictions correspondence between v3 and v2") +
+  coord_cartesian(clip = "off")
+```
+
+```{r, fig.height=5, fig.width=6}
+ggplot(alluvial_data_celltype,
+       aes(y = Freq, axis1 = celltype_v3, axis2 = celltype_v2)) +
+  geom_alluvium(aes(fill = celltype_v3)) +
+  geom_stratum(width = 1/8, fill = "gray95", color = "black") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum))) +
+  scale_x_discrete(limits = c("celltype_v3", "celltype_v2"), expand = c(.05, .05)) +
+  ggtitle("Cell Type correspondence between v3 and v2") +
+  coord_cartesian(clip = "off")
+```
+## 3. Summary
+
+Removing protoplasting-affected genes did not significantly change the clustering or annotation of the scRNAseq datasets. 
+
+Summary of results: (Below are all comparisons using wild type samples, but similar results should be observed when using all genotypes)
+
+1. Most cells in v2 (with protoplast genes) and v3 (without protoplast genes) wild-type samples are overlapping.
+
+```{r}
+print(paste0("WT v2 cells: ", ncol(wt_v2)))
+print(paste0("WT v3 cells: ", ncol(wt_v3)))
+overlap_cells <- intersect(colnames(wt_v2), colnames(wt_v3))
+print(paste0("Overlapping cells between v2 and v3: ", length(overlap_cells)))
+print(paste0("Percentage of overlapping cells: ", round(length(overlap_cells) / ncol(wt_v2) * 100, 2), "%"))
+```
+
+2. Similar clustering and annotations between v2 and v3
+
+As shown in the bar plots and alluvial diagrams:
+
+- Most v3 clusters have a dominant annotation from v2
+- Clustering, label transfer predictions, and cluster annotations are highly similar between v2 and v3
+
+```{r, fig.height=7, fig.width=7}
+p1 <- wt_v3@meta.data %>% 
+  ggplot(aes(x = seurat_clusters, fill = celltype_from_v2)) +
+  geom_bar(position = "fill") +
+  ylab("Proportion") +
+  xlab("Seurat clusters (v3)") +
+  ggtitle("Proportion of cell types in each v3 cluster") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p2 <- wt_v3@meta.data %>% 
+  ggplot(aes(x = celltype_v3, fill = celltype_from_v2)) +
+  geom_bar(position = "fill") +
+  ylab("Proportion") +
+  xlab("celltype_v3") +
+  ggtitle("Proportion of v2 cell types in v3 annotation") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p1/p2 
+```
+
+3. Similar visulisation of v2 and v3 annotations on UMAPs
+
+```{r, fig.width=7.2, fig.height=7}
+(DimPlot(wt_v2, group.by = "celltype_v1.1", label = T, repel = T, label.box = T) + NoLegend() + ggtitle("v2 UMAP, v2 cell type"))+
+  (DimPlot(wt_v2, group.by = "celltype_from_v3", label = T, repel = T, label.box = T) + NoLegend() + ggtitle("v2 UMAP, v3 cell types"))+
+  (DimPlot(wt_v3, group.by = "celltype_from_v2", label = T, repel = T, label.box = T) + NoLegend() + ggtitle("v3 UMAP, v2 cell types")) +
+  (DimPlot(wt_v3, group.by = "celltype_v3", label = T, repel = T, label.box = T) + NoLegend() + ggtitle("v3 UMAP, v3 cell type"))
+  
+```
+
+## session info
+```{r}
+sessionInfo()
+```
+
