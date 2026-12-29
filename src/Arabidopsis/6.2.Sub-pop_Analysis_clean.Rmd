@@ -1,0 +1,509 @@
+---
+title: '6.2 summary of sub-pop analysis'
+author: "ZD"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+    keep_md: yes
+  html_notebook:
+    toc: true
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+  markdown:
+    wrap: 72
+---
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(dev = c("png",'svglite'), message=FALSE, warning = FALSE, tidy=TRUE, dpi = 150)
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+```
+
+Summary of responsive sub-pops (distribution and gene expression)
+
+- show UMAP highlighting res and non-res for CEP (Cortex-Endodermis-Pericycle)
+- random sample a set of genes, and plot expressions of those genes in res and non-res sub pops.
+
+
+## 0. Load
+
+```{r, message=FALSE}
+# Load packages and functions
+suppressMessages({
+  library(patchwork)
+  library(org.At.tair.db)
+  library(knitr)
+  library(Seurat)
+  library(pheatmap)
+  library(UpSetR)
+  library(clusterProfiler)
+  library(ggvenn)
+  library(eulerr)
+  library(ggpubr)
+  library(ggsignif)
+  library(rstatix)
+  library(tidyverse)
+})
+source('../Functions.R')
+source("../Utilities.R")
+
+# Set parameters
+saverds <- FALSE
+celltype_levels <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Cortex", "Endodermis", "Pericycle", "Procambium", "Phloem", "Xylem")
+
+```
+
+```{r, eval=FALSE}
+int_arab <- readRDS(paste0(results_dir, "arab_cytotrace_5.0.rds"))
+meta_wt <- readRDS(paste0(results_dir, "wt_subpop_metadata_6.1.rds"))
+meta_nlp7 <- readRDS(paste0(results_dir, "nlp7_subpop_metadata_6.1.rds"))
+meta_anac <- readRDS(paste0(results_dir, "anac032_subpop_metadata_6.1.rds"))
+
+meta <- do.call("rbind", list(meta_wt, meta_nlp7, meta_anac))
+
+int_arab <- AddMetaData(int_arab, meta, col.name = "celltype_v1.2")
+int_arab <- AddMetaData(int_arab, meta, col.name ="celltype_v1.3")
+
+int_arab <- AddModuleScore(int_arab, features = list(nxt_root), name = "nxt_root")
+int_arab <- AddModuleScore(int_arab, features = list(alvarez20_dir), name = "NLP7_dir_targets_Alvarez20", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(alvarez20_dir_up), name = "NLP7_dir_targets_up_Alvarez20", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(alvarez20_dir_down), name = "NLP7_dir_targets_down_Alvarez20", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(tga1_targets), name = "TGA1_targets_Brooks19", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(tga1_targets_up), name = "TGA1_targets_up_Brooks19", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(tga1_targets_down), name = "TGA1_targets_down_Brooks19", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(tga4_targets), name = "TGA4_targets_Brooks19", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(tga4_targets_up), name = "TGA4_targets_up_Brooks19", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(tga4_targets_down), name = "TGA4_targets_down_Brooks19", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(n_transporter), name = "N_Transporter", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(aa), name = "AA_Metabolism", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(n_assimilation), name = "N_Assimilation", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(alvarez20_indir), name = "NLP7_indir_targets_Alvarez20", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(alvarez20_indir_up), name = "NLP7_indir_targets_Up_Alvarez20", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(alvarez20_indir_down), name = "NLP7_indir_targets_Down_Alvarez20", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(liu22), name = "NLP7_targets_Liu22", assay = "RNA")
+int_arab <- AddModuleScore(int_arab, features = list(marchive13), name = "NLP7_targets_Marchive13", assay = "RNA")
+
+saveRDS(int_arab, paste0(results_dir, "arab_subpop_6.2.rds"))
+```
+
+```{r}
+int_arab <- readRDS(paste0(results_dir, "arab_subpop_6.2.rds"))
+```
+
+
+```{r}
+set.seed(123)
+rdn_gene1 <- sample(rownames(int_arab), length(intersect(nxt_root, rownames(int_arab))))
+rdn_gene2 <- sample(rownames(int_arab), length(intersect(nxt_root, rownames(int_arab))))
+rdn_gene3 <- sample(rownames(int_arab), length(intersect(nxt_root, rownames(int_arab))))
+
+```
+
+## 1. Summary of responsive sub-pops in wt
+
+```{r}
+wt <- subset(int_arab, subset = genotype == "Col0")
+
+wt <- AddModuleScore(wt, features = list(protoplast$GeneID), name = "Protoplast", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(protoplast_no_n), name = "Protoplast_no_n", assay = "RNA")
+
+wt <- AddModuleScore(wt, features = list(nxt_root), name = "nxt_root", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(nxt_no_p), name = "nxt_nop", assay = "RNA")
+
+wt <- AddModuleScore(wt, features = list(alvarez20_dir), name = "NLP7_dir_targets_Alvarez20", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(alvarez20_indir), name = "NLP7_indir_targets_Alvarez20", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(liu22), name = "NLP7_targets_Liu22", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(marchive13), name = "NLP7_targets_Marchive13", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga1_targets), name = "TGA1_targets_Brooks19", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(tga4_targets), name = "TGA4_targets_Brooks19", assay = "RNA")
+
+wt <- AddModuleScore(wt, features = list(rdn_gene1), name = "Random_Genes_1", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(rdn_gene2), name = "Random_Genes_2", assay = "RNA")
+wt <- AddModuleScore(wt, features = list(rdn_gene3), name = "Random_Genes_3", assay = "RNA")
+```
+
+```{r}
+wt <- FindVariableFeatures(wt, assay = "RNA")
+var.features <- VariableFeatures(wt, assay = "RNA")
+
+wt <- AddModuleScore(wt, features = list(var.features), name = "Variable_Genes", assay = "RNA")
+```
+
+```{r}
+features <- c("AT3G61830","AT1G77450","AT4G24020", "nxt_root1", "NLP7_dir_targets_Alvarez201","Variable_Genes1","Random_Genes_11")
+features_labels <- c("ARF18","ANAC032","NLP7","N_Res_Genes","NLP7_dir","Variable_Genes","Random_Genes")
+```
+
+
+```{r}
+DotPlot(subset(wt, subset = celltype_v1.1 %in% c("Cortex", "Endodermis", "Pericycle")), 
+        group.by = "celltype_v1.3",
+        features = features, 
+        assay = "RNA",
+        cols = "RdBu") +
+  scale_color_gradient2(low = "#2c7bb6",
+                        mid = "white", high = "#d7191c", midpoint = 0) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "Module Scores", y = "") +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+  size = guide_legend(title = "Per. Exp.")) +
+  scale_x_discrete(labels =features_labels)
+```
+
+```{r}
+DotPlot(subset(wt, subset = celltype_v1.1 %in% c("Cortex", "Endodermis", "Pericycle")), 
+        group.by = "celltype_v1.3",
+        split.by = "nitrate",
+        features = features, 
+        assay = "RNA",
+        cols = "RdBu") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  scale_x_discrete(labels = features_labels)
+```
+
+## 2. Summary of sub-pops across genotypes
+
+```{r}
+plot_list_nlp7 <- readRDS(paste0(results_dir, "6.1.Sub_pop_Responsive_plot_list_nlp7.rds"))
+plot_list_anac032 <- readRDS(paste0(results_dir, "6.1.Sub_pop_Responsive_plot_list_anac032.rds"))
+```
+
+
+```{r, fig.width = 7.2, fig.height = 4}
+(plot_list_nlp7[["Cortex"]][["correlation"]][[3]] + labs(title = "Cortex", y = "nlp7") + theme(axis.title.x = element_blank(), axis.title.y = element_text(face = "italic")) )+
+  (plot_list_nlp7[["Endodermis"]][["correlation"]][[3]] + labs(title = "Endodermis") + theme(axis.title.x = element_blank(),axis.title.y = element_blank())) +
+  (plot_list_nlp7[["Pericycle"]][["correlation"]][[3]] + labs(title = "Pericycle") + theme(axis.title.x = element_blank(),axis.title.y = element_blank())) +
+  (plot_list_nlp7[["Cortex"]][["correlation"]][[4]] + labs(title = "") + theme(axis.text.x = element_blank(), axis.text.y = element_blank(),axis.title.x = element_blank())) +
+  (plot_list_anac032[["Cortex"]][["correlation"]][[3]] + labs(title = "", y = "anac032") + theme( axis.title.y = element_text(face = "italic")))+
+  (plot_list_anac032[["Endodermis"]][["correlation"]][[3]] + labs(title = "")+ theme(axis.title.y = element_blank())) +
+  (plot_list_anac032[["Pericycle"]][["correlation"]][[3]] + labs(title = "")+ theme(axis.title.y = element_blank())) +
+  plot_layout(ncol = 4) &
+  theme(
+    axis.text = element_text(size = 10),
+    axis.title = element_text(size = 12),
+    title = element_text(size = 14)
+  )
+
+
+```
+
+## 3. DE analysis (res vs non_res)
+Load results from 6.1.1
+
+```{r}
+path <- paste0(paste0(results_dir,"Responsive_wt_DE_results_all.xlsx"))
+sheets <- readxl::excel_sheets(path)
+
+de_results_list <- lapply(sheets, readxl::read_excel, path = path)
+names(de_results_list) <- sheets
+
+```
+
+### Overlaps of DE genes
+```{r}
+cortex_de <- de_results_list[["Cortex_Res_vs_NonRes"]]$gene[de_results_list[["Cortex_Res_vs_NonRes"]]$FM_threshold == "Up"]
+peri_de <- de_results_list[["Pericycle_Res_vs_NonRes"]]$gene[de_results_list[["Pericycle_Res_vs_NonRes"]]$FM_threshold == "Up"]
+endo_de <- de_results_list[["Endodermis_Res_vs_NonRes"]]$gene[de_results_list[["Endodermis_Res_vs_NonRes"]]$FM_threshold == "Up"]
+
+```
+
+
+```{r, fig.height=4.5,fig.width=4.5}
+ggvenn(list("Cortex" = cortex_de, 
+            "Pericycle" = peri_de,
+            "Endodermis" = endo_de), 
+       fill_color = venn_cols[1:3],
+       show_percentage = F) +
+  ggtitle("Up-regulated genes in Responsive sub-pops of \neach cell type")
+
+```
+
+```{r, fig.height=6,fig.width=6,include=FALSE}
+alvarez20_dir_n <- c(alvarez20_dir, "AT4G24020")
+ggvenn(list("Cortex" = cortex_de, 
+            "Pericycle" = peri_de,
+            "Endodermis" = endo_de,
+            "NLP7 DirTargets" = alvarez20_dir_n), fill_color = venn_cols[1:4]) +
+  ggtitle("Up-regulated genes in Responsive sub-pops of \neach cell type and AtNLP7 direct targets")
+
+```
+
+
+```{r, fig.height=4.5,fig.width=4.5}
+alvarez20_dir_n <- c(alvarez20_dir, "AT4G24020")
+
+p <- upset_from_list(rownames(wt), list(
+  "Cortex"          = cortex_de, 
+  "Pericycle"       = peri_de,
+  "Endodermis"      = endo_de,
+  "NLP7 DirTargets" = alvarez20_dir_n))
+
+# Save to file
+svg("fig3a.svg", width = 4.5, height = 4.5)
+print(p)
+dev.off()
+```
+### GO for DE genes 
+
+Different functions of unique and shared functions
+
+```{r}
+#load DEGs again to make sure we are using the correct gene sets
+cortex_de <- de_results_list[["Cortex_Res_vs_NonRes"]]$gene[de_results_list[["Cortex_Res_vs_NonRes"]]$FM_threshold == "Up"]
+peri_de <- de_results_list[["Pericycle_Res_vs_NonRes"]]$gene[de_results_list[["Pericycle_Res_vs_NonRes"]]$FM_threshold == "Up"]
+endo_de <- de_results_list[["Endodermis_Res_vs_NonRes"]]$gene[de_results_list[["Endodermis_Res_vs_NonRes"]]$FM_threshold == "Up"]
+
+unique_cortex <- Reduce(setdiff, list(cortex_de, peri_de, endo_de))
+unique_endo <- Reduce(setdiff, list(endo_de, cortex_de, peri_de))
+unique_pericycle <- Reduce(setdiff, list(peri_de, cortex_de, endo_de))
+
+shared <- Reduce(intersect, list(cortex_de, peri_de, endo_de))
+
+go_list <- list()
+```
+
+GO(clusterProfiler)
+```{r, fig.height=5,fig.width=4}
+options(enrichment_force_universe=FALSE)
+ego_de <- compareCluster(
+  geneCluster    = list(Shared = shared,
+                       Cortex = unique_cortex,
+                       Endodermis = unique_endo,
+                       Pericycle = unique_pericycle),
+  fun            = enrichGO,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(wt)
+)
+
+ego_de_simplified <- clusterProfiler::simplify(ego_de)
+dotplot(ego_de_simplified, showCategory = 5,font.size = 9)+ 
+  ggtitle("GO terms enriched in unique DEGs\nof Responsive sub-pops")+
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) 
+
+
+ego_de_simplified@compareClusterResult %>%
+  as.data.frame() %>%
+  write_csv(paste0(results_dir,"GO_terms_enriched_in_unique_DEGs_of_Responsive_sub-pops.csv"))
+```
+
+```{r, fig.height=5,fig.width=6}
+go_degs_sub_clean <- read_csv(paste0(results_dir,"GO_terms_enriched_in_unique_DEGs_of_Responsive_sub-pops_clean.csv"))
+
+go_degs_sub_clean %>%
+  filter(is.na(Redundancy)) %>% 
+  mutate(Cluster = factor(Cluster, levels = c("Shared", "Cortex", "Endodermis", "Pericycle"))) %>%
+  group_by(Cluster) %>%
+  slice_max(FoldEnrichment, n = 7) %>% #Top GOs by FoldEnrichment for each cluster
+  ungroup() %>%
+  arrange(Cluster, FoldEnrichment) %>%
+  mutate(Description = factor(Description, levels = unique(Description))) %>% 
+  ggplot(aes(x = Cluster, y = Description, size = FoldEnrichment, color = p.adjust)) +
+  geom_point() +
+  theme_bw()+
+  labs(x = "Cluster", y = "GO Term", size = "Fold Enrichment", color = "Adjusted P-value") +
+  scale_color_gradient(low = "#e06663", high = "#327eba") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+```
+
+
+```{r}
+go_list[["Subpop_DEGs_All"]] <- ego_de_simplified@compareClusterResult %>%
+  as.data.frame()
+```
+
+
+### DE and NLP7
+
+Whether the different NLP7 targets underlie different functions of these two cell types?
+```{r}
+unique_cortex_nlp <- intersect(unique_cortex, alvarez20_dir_n)
+unique_pericycle_nlp <- intersect(unique_pericycle,alvarez20_dir_n)
+unique_endo_nlp <- intersect(unique_endo,alvarez20_dir_n)
+
+overlap_nlp_targets <- Reduce(intersect, list(cortex_de, peri_de, endo_de,alvarez20_dir_n))
+
+de_nlp_targets <- data.frame(GeneID = alvarez20_dir_n,
+                         Found_in = case_when(
+                           alvarez20_dir_n %in% overlap_nlp_targets ~ "Shared",
+                           alvarez20_dir_n %in% unique_cortex_nlp ~ "Cortex",
+                           alvarez20_dir_n %in% unique_pericycle_nlp ~ "Pericycle",
+                           alvarez20_dir_n %in% unique_endo_nlp ~ "Endodermis",
+                           TRUE ~ "Neither")
+                         )
+
+de_nlp_targets <- de_nlp_targets %>% 
+  dplyr::filter(Found_in != "Neither") %>%
+  dplyr::mutate(GeneName = mapIds(org.At.tair.db, keys = GeneID, column = "SYMBOL", keytype = "TAIR", multiVals = "first")) %>%
+  dplyr::mutate(Description = mapIds(org.At.tair.db, keys = GeneID, column = "GENENAME", keytype = "TAIR", multiVals = "first"))
+
+head(de_nlp_targets)
+
+de_nlp_targets %>% 
+  group_by(Found_in) %>%
+  summarise(n = n())
+
+
+```
+
+GO(clusterProfiler)
+
+```{r, fig.height=6.5,fig.width=5}
+options(enrichment_force_universe=FALSE)
+ego_nlp <- compareCluster(
+  geneCluster    = list(Shared = overlap_nlp_targets,
+                       Cortex = unique_cortex_nlp,
+                       Pericycle = unique_pericycle_nlp,
+                       Endodermis = unique_endo_nlp),
+  fun            = enrichGO,
+  OrgDb          = org.At.tair.db,
+  keyType        = "TAIR",
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = padj_cutoff,
+  universe       = rownames(wt)
+)
+
+
+ego_nlp_simplified <- clusterProfiler::simplify(ego_nlp)
+dotplot(ego_nlp_simplified, showCategory = 8) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "top") +
+  ggtitle("GO terms enriched in NLP7 direct targets\nin unique DEGs of Responsive sub-pops")
+
+```
+
+
+
+
+```{r}
+go_list[["Subpop_DEGs_NLP7_DirTargets"]] <- ego_nlp_simplified@compareClusterResult %>%
+  as.data.frame()
+```
+
+
+callose localization genes, AT1G64060/AT5G66850/AT1G70520:
+
+- AT1G64060: RBOH F. Interacts with AtrbohD gene to fine tune the spatial control of ROI production and hypersensitive response to cell in and around infection site. In tomato, SnRK1α1 interacts with and activates RBOH1 (closest to RBOH F in Arabidopsis) through phosphorylation of three N-terminal serine residues, leading to increased apoplastic ROS production and enhanced tolerance to low nitrogen conditions. (https://academic.oup.com/plcell/article/37/1/koae321/7922601). RBOH-mediated ROS production facilitates lateral root emergence in Arabidopsis (https://journals.biologists.com/dev/article/143/18/3328/47389/RBOH-mediated-ROS-production-facilitates-lateral).
+- AT5G66850: MAPKKK5. Encodes a member of the MEKK subfamily that functions redundantly with MAPKKK3 to activate MPK3/6 downstream of multiple pattern recognition receptors and confer resistance to both bacterial and fungal pathogens.
+- AT1G70520: CRK2. Encodes a cysteine-rich receptor-like protein kinase located to the plasma membrane. Involved in regulating microbe-associated molecular pattern-triggered ROS production and stress induced callose deposition at the plasmodesmata in roots. Required for MAMP-triggered responses and resistance to Pseudomonas syringae pv. tomato 118 DC3000 .
+
+```{r, fig.height=6, fig.width=5.5}
+callose_genes <- c("AT1G64060", "AT5G66850", "AT1G70520")
+callose_labels <- c("RBOHF", "MAPKKK5", "CRK2")
+
+Idents(wt) <- "celltype_v1.3"
+levels(wt) <- c("Meristematic", "Root Cap", "Atrichoblast", "Trichoblast", "Cortex_Res", "Cortex_NonRes", "Endodermis_Res", "Endodermis_NonRes", "Pericycle_Res", "Pericycle_NonRes", "Procambium", "Phloem", "Xylem")
+DotPlot(wt, 
+        group.by = "celltype_v1.3",
+        split.by = "nitrate",
+        features = callose_genes, 
+        cols = "RdBu") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  guides(color = guide_colorbar(title = "Avg. Exp."),
+    size = guide_legend(title = "Per. Exp.")) +
+  scale_x_discrete(labels = callose_labels) +
+  labs(x = "", y = "") +
+  ggtitle("Callose localization genes")
+```
+
+
+Show some interesting genes: TFs
+
+```{r}
+tfs <- readxl::read_excel(paste0(ref_dir,"GOI.xlsx"), sheet = "TFs") %>%
+  dplyr::pull(GeneID)
+
+de_nlp_targets %>% 
+  dplyr::filter(GeneID %in% tfs)
+```
+One of TF hub for N-responses, CDF1, is found in both cortex and pericycle DEGs (Varala2018).
+
+```{r, fig.height=7, fig.width=7}
+goi <- c("AT4G39780", "AT5G62430", 
+         "AT1G12110","AT5G50200","AT1G08090","AT5G50260",
+         "AT1G19850","AT2G43500","AT3G49940","AT5G46590", "AT2G22430",
+         "AT2G47260")
+goi_names <- c("ERF60", "CDF1", 
+               "NRT1.1","NRT3.1","ACH1","CEP1",
+               "ARF5","NLP8","LBD38","ANAC096", "ATHB6",
+               "ATWRKY23")
+
+
+DotPlot(wt,
+  features = goi,
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = goi_names) +  
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+```
+
+```{r}
+DotPlot(subset(wt, subset = celltype_v1.1 %in% c("Cortex", "Endodermis", "Pericycle")),
+  features = goi,
+  split.by = "nitrate",
+  cols = "RdBu"
+) +
+  scale_x_discrete(labels = goi_names) +  
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    legend.position = "right",
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+```
+
+
+
+## Save and session info
+
+```{r, eval=FALSE}
+de_celltype_list <- de_geno_list[["Col0"]]
+de_celltype_all_wt <- do.call(rbind, lapply(names(de_celltype_list), function(x) {
+    df <- de_celltype_list[[x]]
+    df$celltype <- x
+    return(df)
+}))
+
+de_celltype_list <- de_geno_list[["nlp7"]]
+de_celltype_all_nlp7 <- do.call(rbind, lapply(names(de_celltype_list), function(x) {
+    df <- de_celltype_list[[x]]
+    df$celltype <- x
+    return(df)
+}))
+
+de_celltype_list <- de_geno_list[["anac032"]]
+de_celltype_all_anac032 <- do.call(rbind, lapply(names(de_celltype_list), function(x) {
+    df <- de_celltype_list[[x]]
+    df$celltype <- x
+    return(df)
+}))
+
+writexl::write_xlsx(list(
+  "Col0" = de_celltype_all_wt,
+  "nlp7" = de_celltype_all_nlp7,
+  "anac032" = de_celltype_all_anac032
+), paste0(results_dir, "DE_arab_v1.2.xlsx"))
+
+writexl::write_xlsx(go_list, paste0(results_dir, "6.2.Subpop_DEGs_GO_results.xlsx"))
+```
+
+
+```{r}
+sessionInfo()
+```
+
