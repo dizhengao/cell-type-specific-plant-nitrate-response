@@ -10,6 +10,7 @@
 *.rda
 *.RData
 *.Rhistory
-results/
+results/*
+!results/README.md
 src/Comparison/1.0.Integration_Homology_EP.html
 src/Comparison/1.0.Integration_Homology_kk.html
